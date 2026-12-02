@@ -45,6 +45,22 @@ fn server_command(port: u16) -> Command {
     server_command_from(Path::new(EXE), port)
 }
 
+/// A private path to the document executable that a test may unlink and replace.
+///
+/// Hard-linked rather than copied: a copy is open for writing while it is
+/// created, and a test that forks concurrently keeps that descriptor alive in
+/// its child, so executing the copy fails with ETXTBSY. A hard link never opens
+/// the file for writing. CARGO_TARGET_TMPDIR shares a filesystem with EXE.
+fn private_executable() -> (TempDir, PathBuf) {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("temporary executable directory");
+    let executable = directory.path().join("document");
+
+    fs::hard_link(EXE, &executable).expect("link document executable");
+
+    (directory, executable)
+}
+
 fn wait_for_service(child: &mut Child, port: u16) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let health = format!("http://127.0.0.1:{port}/health");
@@ -1566,10 +1582,7 @@ fn worker_spawn_failure_is_reported_after_discard() {
         unistd::Pid,
     };
 
-    let executable_dir = tempfile::tempdir().expect("temporary executable directory");
-    let executable = executable_dir.path().join("document");
-
-    fs::copy(EXE, &executable).expect("copy document executable");
+    let (_executable_dir, executable) = private_executable();
 
     let data = tempfile::tempdir().expect("server data directory");
     let port = free_port();
@@ -1681,10 +1694,7 @@ fn malformed_worker_response_is_an_internal_error() {
         unistd::Pid,
     };
 
-    let executable_dir = tempfile::tempdir().expect("temporary executable directory");
-    let executable = executable_dir.path().join("document");
-
-    fs::copy(EXE, &executable).expect("copy document executable");
+    let (_executable_dir, executable) = private_executable();
 
     let data = tempfile::tempdir().expect("server data directory");
     let port = free_port();
@@ -1700,7 +1710,7 @@ fn malformed_worker_response_is_an_internal_error() {
     let client = reqwest::blocking::Client::new();
     let base = format!("http://127.0.0.1:{port}");
 
-    // The server and its single worker are already running from the copied
+    // The server and its single worker are already running from the linked
     // executable. Unlinking it does not affect either running process.
     fs::remove_file(&executable).expect("remove document executable");
 
@@ -1784,10 +1794,7 @@ fn worker_that_omits_pdf_frame_is_discarded() {
         unistd::Pid,
     };
 
-    let executable_dir = tempfile::tempdir().expect("temporary executable directory");
-    let executable = executable_dir.path().join("document");
-
-    fs::copy(EXE, &executable).expect("copy document executable");
+    let (_executable_dir, executable) = private_executable();
 
     let data = tempfile::tempdir().expect("server data directory");
     let port = free_port();
@@ -1882,10 +1889,7 @@ fn worker_that_exits_without_a_response_is_discarded() {
         unistd::Pid,
     };
 
-    let executable_dir = tempfile::tempdir().expect("temporary executable directory");
-    let executable = executable_dir.path().join("document");
-
-    fs::copy(EXE, &executable).expect("copy document executable");
+    let (_executable_dir, executable) = private_executable();
 
     let data = tempfile::tempdir().expect("server data directory");
     let port = free_port();
