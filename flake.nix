@@ -64,30 +64,9 @@
 
       formatter = pkgs.alejandra;
 
-      devShells.default = pkgs.mkShell {
-        packages = with pkgs; [
-          # Development tooling
-          git
-          tokei
-          ripgrep
-          gh
-          pre-commit
-
-          # Web tooling
-          bun
-
-          # Workflow tooling
-          actionlint
-          shellcheck
-          zizmor
-        ];
-
-        shellHook = ''
-          # Generate the .pre-commit-config.yaml symlink when entering the dev shell
-          ${config.pre-commit.shellHook}
-
-          echo "Welcome to root dev shell on ${system}!"
-        '';
+      devShells = import ./tools/shells.nix {
+        inherit pkgs system;
+        preCommitHooks = config.pre-commit.shellHook;
       };
 
       packages = {

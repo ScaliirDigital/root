@@ -1,0 +1,90 @@
+{
+  pkgs,
+  system,
+  preCommitHooks,
+}: let
+  devPackages = with pkgs; [
+    git
+    gh
+    prek
+    ripgrep
+    tokei
+  ];
+
+  rustPackages = with pkgs; [
+    cargo
+    rustc
+    rustfmt
+    clippy
+    cargo-llvm-cov
+  ];
+
+  # Services and tools the test suites need.
+  testPackages = with pkgs; [
+    curl
+    rustfs
+  ];
+
+  webPackages = with pkgs; [
+    nodejs
+    bun
+    deno
+    biome
+  ];
+
+  actionsPackages = with pkgs; [
+    actionlint
+    shellcheck
+    zizmor
+  ];
+
+  # cargo-llvm-cov needs llvm-cov and llvm-profdata matching rustc's LLVM.
+  rustEnv = {
+    LLVM_COV = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-cov";
+    LLVM_PROFDATA = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-profdata";
+  };
+in {
+  rust = pkgs.mkShell {
+    packages = devPackages ++ rustPackages ++ testPackages;
+    env = rustEnv;
+    shellHook = preCommitHooks;
+    passthru.probes = [
+      "cargo --version"
+      "cargo fmt --version"
+      "cargo clippy --version"
+      "cargo llvm-cov --version"
+      "rustfs --version"
+    ];
+  };
+
+  web = pkgs.mkShell {
+    packages = devPackages ++ webPackages;
+    shellHook = preCommitHooks;
+    passthru.probes = [
+      "node --version"
+      "bun --version"
+      "deno --version"
+      "biome --version"
+    ];
+  };
+
+  actions = pkgs.mkShell {
+    packages = devPackages ++ actionsPackages;
+    shellHook = preCommitHooks;
+    passthru.probes = [
+      "actionlint --version"
+      "shellcheck --version"
+      "zizmor --version"
+    ];
+  };
+
+  default = pkgs.mkShell {
+    packages = devPackages ++ rustPackages ++ testPackages ++ webPackages ++ actionsPackages;
+    env = rustEnv;
+
+    shellHook = ''
+      ${preCommitHooks}
+      echo "Welcome to root dev shell on ${system}!"
+    '';
+  };
+}
