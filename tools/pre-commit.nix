@@ -1,4 +1,4 @@
-_: {
+{pkgs, ...}: {
   # Nix
   alejandra.enable = true;
   deadnix.enable = true;
@@ -26,6 +26,15 @@ _: {
 
   # Commit message
   convco.enable = true;
+
+  # Rust
+  # Overrides the built-in cargo-based hook to check files directly,
+  # so every Rust package is covered without a manifest at the root.
+  rustfmt = {
+    enable = true;
+    entry = "${pkgs.rustfmt}/bin/rustfmt --check --edition 2024";
+    pass_filenames = true;
+  };
 
   # Web
   biome = {
