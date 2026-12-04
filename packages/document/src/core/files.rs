@@ -534,7 +534,7 @@ mod tests {
         let error = serde_json::from_str::<Files>(r#"{"content":{"main.typ":"not base64!"}}"#)
             .expect_err("invalid base64");
 
-        assert!(!error.to_string().is_empty());
+        assert_ne!(error.to_string(), "");
     }
 
     /// The entrypoint may be left out; `main.typ` is the common case.

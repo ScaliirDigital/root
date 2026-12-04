@@ -486,7 +486,7 @@ fn manifest_contains_complete_metadata() {
     assert_eq!(manifest.fixture, fixture);
     assert_eq!(manifest.renderer, RENDERER);
     assert_eq!(manifest.files.len(), 2);
-    assert!(!manifest.created_at.is_empty());
+    assert_ne!(manifest.created_at, "");
 
     for (path, bytes) in &files.content {
         assert_eq!(
@@ -1018,7 +1018,7 @@ async fn list_groups_versions_by_template() {
         files(b"a").hash().to_string()
     );
 
-    assert!(!listed["invoice"][0].created_at.is_empty());
+    assert_ne!(listed["invoice"][0].created_at, "");
 }
 
 // -----------------------------------------------------------------------------

@@ -717,7 +717,7 @@ mod tests {
         .expect("isolated compile should succeed");
 
         assert_eq!(document.pdf, b"pdf");
-        assert!(document.warnings.is_empty());
+        assert_eq!(document.warnings, Vec::<String>::new());
 
         assert_eq!(
             pool.idle.lock().expect("worker pool lock poisoned").len(),
@@ -745,7 +745,7 @@ mod tests {
 
         assert_eq!(run_worker(&mut stdin, &mut stdout), ExitCode::FAILURE);
 
-        assert!(stdout.is_empty());
+        assert_eq!(stdout, Vec::<u8>::new());
     }
 
     #[test]
@@ -954,6 +954,6 @@ mod tests {
         let code = run_worker(&mut stdin, &mut stdout);
 
         assert_eq!(code, ExitCode::SUCCESS);
-        assert!(!stdout.is_empty());
+        assert_ne!(stdout, Vec::<u8>::new());
     }
 }
