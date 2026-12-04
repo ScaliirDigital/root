@@ -385,7 +385,7 @@ fn hash_prints_a_content_hash() {
     let hash = stdout(&output);
     let hash = hash.trim();
 
-    assert!(!hash.is_empty());
+    assert_ne!(hash, "");
     assert!(!hash.contains(char::is_whitespace));
 }
 

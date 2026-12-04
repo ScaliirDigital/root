@@ -50,10 +50,10 @@ fn server_command(port: u16) -> Command {
 /// Hard-linked rather than copied: a copy is open for writing while it is
 /// created, and a test that forks concurrently keeps that descriptor alive in
 /// its child, so executing the copy fails with ETXTBSY. A hard link never opens
-/// the file for writing. CARGO_TARGET_TMPDIR shares a filesystem with EXE.
+/// the file for writing. `CARGO_TARGET_TMPDIR` shares a filesystem with EXE.
 fn private_executable() -> (TempDir, PathBuf) {
-    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .expect("temporary executable directory");
+    let directory =
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("temporary executable directory");
     let executable = directory.path().join("document");
 
     fs::hard_link(EXE, &executable).expect("link document executable");
