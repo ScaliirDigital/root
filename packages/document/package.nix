@@ -71,6 +71,12 @@ in
           grep -E "statically linked|static-pie linked"
       '';
 
+    # Commands run from this package's directory inside its dev shell.
+    # Each kind replaces the shell default of the same name.
+    passthru.verify = {
+      test = "cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100";
+    };
+
     meta = {
       description = "Deterministic PDF rendering as a service";
       homepage = "https://github.com/ScaliirDigital/root";
