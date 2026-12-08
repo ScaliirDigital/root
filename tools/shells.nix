@@ -55,6 +55,14 @@ in {
       "cargo llvm-cov --version"
       "rustfs --version"
     ];
+    # Routine checks for packages built in this shell, run from the package
+    # directory. A package may replace any kind with its own passthru.verify.
+    passthru.verify = {
+      fix = "cargo fmt";
+      format = "cargo fmt --check";
+      lint = "cargo clippy --all-targets -- -D warnings";
+      test = "cargo test";
+    };
   };
 
   web = pkgs.mkShell {
