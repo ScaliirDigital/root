@@ -63,20 +63,28 @@ in {
   rust = shell {
     packages = devPackages ++ rustPackages ++ testPackages;
     env = rustEnv;
-    passthru.probes = [
-      "cargo --version"
-      "cargo fmt --version"
-      "cargo clippy --version"
-      "cargo llvm-cov --version"
-      "rustfs --version"
-    ];
-    # Routine checks for packages built in this shell, run from the package
-    # directory. A package may replace any kind with its own passthru.verify.
-    passthru.verify = {
-      fix = "cargo fmt";
-      format = "cargo fmt --check";
-      lint = "cargo clippy --all-targets -- -D warnings";
-      test = "cargo test";
+
+    passthru = {
+      probes = [
+        "cargo --version"
+        "cargo fmt --version"
+        "cargo clippy --version"
+        "cargo llvm-cov --version"
+        "rustfs --version"
+      ];
+
+      # Fetches dependencies while the network is open.
+      prefetch = [
+        "cargo fetch --locked"
+      ];
+
+      # Routine checks, run from each verification directory of the plan.
+      verify = {
+        fix = "cargo fmt";
+        format = "cargo fmt --check";
+        lint = "cargo clippy --all-targets -- -D warnings";
+        test = "cargo test";
+      };
     };
   };
 
