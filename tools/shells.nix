@@ -45,15 +45,18 @@
   };
 
   # Builds a dev shell that consuming flakes can extend via .override,
-  # e.g. to add packages or to install their own hook config.
+  # e.g. to add packages, attach their own passthru or install their own
+  # hook config.
   shell = attrs:
     pkgs.lib.makeOverridable ({
       extraPackages ? [],
+      passthru ? {},
       shellHook ? attrs.shellHook or preCommitHooks,
     }:
       pkgs.mkShell (attrs
         // {
           packages = attrs.packages ++ extraPackages;
+          passthru = (attrs.passthru or {}) // passthru;
           inherit shellHook;
         })) {};
 in {
