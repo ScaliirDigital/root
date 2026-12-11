@@ -43,11 +43,23 @@
     LLVM_COV = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-cov";
     LLVM_PROFDATA = "${pkgs.rustc.llvmPackages.llvm}/bin/llvm-profdata";
   };
+
+  # Builds a dev shell that consuming flakes can extend via .override,
+  # e.g. to add packages or to install their own hook config.
+  shell = attrs:
+    pkgs.lib.makeOverridable ({
+      extraPackages ? [],
+      shellHook ? attrs.shellHook or preCommitHooks,
+    }:
+      pkgs.mkShell (attrs
+        // {
+          packages = attrs.packages ++ extraPackages;
+          inherit shellHook;
+        })) {};
 in {
-  rust = pkgs.mkShell {
+  rust = shell {
     packages = devPackages ++ rustPackages ++ testPackages;
     env = rustEnv;
-    shellHook = preCommitHooks;
     passthru.probes = [
       "cargo --version"
       "cargo fmt --version"
@@ -65,9 +77,8 @@ in {
     };
   };
 
-  web = pkgs.mkShell {
+  web = shell {
     packages = devPackages ++ webPackages;
-    shellHook = preCommitHooks;
     passthru.probes = [
       "node --version"
       "bun --version"
@@ -76,9 +87,8 @@ in {
     ];
   };
 
-  actions = pkgs.mkShell {
+  actions = shell {
     packages = devPackages ++ actionsPackages;
-    shellHook = preCommitHooks;
     passthru.probes = [
       "actionlint --version"
       "shellcheck --version"
@@ -86,7 +96,7 @@ in {
     ];
   };
 
-  default = pkgs.mkShell {
+  default = shell {
     packages = devPackages ++ rustPackages ++ testPackages ++ webPackages ++ actionsPackages;
     env = rustEnv;
 
