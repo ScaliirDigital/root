@@ -238,7 +238,9 @@ export function createCacheServer(
         clientAddress,
       );
       rendersInFlight.set(cacheKey, result.entry);
-      result.entry.finally(() => rendersInFlight.delete(cacheKey));
+      result.entry
+        .catch(() => {})
+        .finally(() => rendersInFlight.delete(cacheKey));
       return result.streaming;
     }
 
