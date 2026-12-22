@@ -170,15 +170,23 @@ describe('Adapter', () => {
     test('uses defaults for missing settings', async () => {
       const enabled = await setUp(bun({ cache: true }));
       const customized = await setUp(
-        bun({ cache: { cacheDir: '/cache', warmOnInit: true } }),
+        bun({
+          cache: {
+            maxDiskByteSize: 1024,
+            cacheDir: '/cache',
+            warmOnInit: true,
+          },
+        }),
       );
 
       expect(readServerOptions(enabled.config).cache).toEqual({
         maxByteSize: 50 * 1024 * 1024,
+        maxDiskByteSize: 512 * 1024 * 1024,
         warmOnInit: false,
       });
       expect(readServerOptions(customized.config).cache).toEqual({
         maxByteSize: 50 * 1024 * 1024,
+        maxDiskByteSize: 1024,
         cacheDir: '/cache',
         warmOnInit: true,
       });

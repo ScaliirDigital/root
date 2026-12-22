@@ -14,8 +14,11 @@ function getCache(): CacheControl | undefined {
 }
 
 /**
- * Expire a cache entry by pathname. The entry is deleted and will be
- * re-rendered on the next request (lazy revalidation).
+ * Expire a path with all its query variants. The entries are deleted and will
+ * be re-rendered on the next request (lazy revalidation).
+ *
+ * `pathname` is decoded and has no query, for example `/café`. Paths below it
+ * stay cached. The path of the image endpoint covers all optimized images.
  *
  * No-op when caching is not enabled — safe to call unconditionally.
  *
@@ -32,8 +35,9 @@ export async function unstable_expirePath(pathname: string): Promise<void> {
 }
 
 /**
- * Expire all cache entries. Every cached page is deleted and will be
- * re-rendered on the next request (lazy revalidation).
+ * Expire all cached pages with all their query variants. They are deleted and
+ * will be re-rendered on the next request (lazy revalidation). Optimized
+ * images stay cached.
  *
  * No-op when caching is not enabled — safe to call unconditionally.
  *

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findAdapterDir } from '../paths.ts';
+import { decodePathname, findAdapterDir } from '../paths.ts';
 
 let root: string;
 let adapterDir: string;
@@ -32,6 +32,18 @@ describe('Paths', () => {
       expect(() => findAdapterDir(join(root, 'a/b/c/d/e'))).toThrow(
         'Could not find .astro-bun-adapter',
       );
+    });
+  });
+
+  describe('decode path', () => {
+    test('returns the decoded path', () => {
+      expect(decodePathname('/caf%C3%A9/a%2Fb')).toBe('/café/a/b');
+    });
+
+    test('returns nothing for a path that cannot name a resource', () => {
+      for (const pathname of ['/%', '/%FF', '/a%00b']) {
+        expect(decodePathname(pathname), pathname).toBeUndefined();
+      }
     });
   });
 });

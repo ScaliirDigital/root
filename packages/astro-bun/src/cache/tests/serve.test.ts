@@ -31,6 +31,7 @@ function makeServer(
   origin: (r: Request) => Promise<Response>,
   deps = fakeDeps(),
   isStorable: (response: Response) => boolean = () => true,
+  maxDiskByteSize = 1024 * 1024,
 ) {
   return {
     server: createCacheServer(
@@ -38,6 +39,7 @@ function makeServer(
         origin,
         isStorable,
         maxByteSize: 1024 * 1024,
+        maxDiskByteSize,
         cacheDir: CACHE_DIR,
         buildId: BUILD_ID,
         warmOnInit: false,
@@ -47,6 +49,15 @@ function makeServer(
     ),
     deps,
   };
+}
+
+type Server = ReturnType<typeof makeServer>['server'];
+
+/** Request a key and return the cache status once the body has arrived. */
+async function readStatus(server: Server, key: string) {
+  const response = await server(req(key), key);
+  await response.text();
+  return response.headers.get('x-astro-cache');
 }
 
 describe('Cache', () => {
@@ -304,6 +315,32 @@ describe('Cache', () => {
       expect(await second.text()).toBe('v2');
       expect(origin).toHaveBeenCalledTimes(2);
     });
+
+    test('serves a page above the disk limit without storing it', async () => {
+      const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'large');
+      const { server } = makeServer(origin, fakeDeps(), () => true, 100);
+
+      for (let i = 0; i < 2; i++) {
+        const response = await server(req('/page'), '/page');
+        expect(response.headers.get('x-astro-cache')).toBe('MISS');
+        expect(await response.text()).toBe('large');
+        // Let the render finish, or the next request would share it.
+        await new Promise((r) => setImmediate(r));
+      }
+      expect(origin).toHaveBeenCalledTimes(2);
+    });
+
+    test('writes no files with a disk limit of zero', async () => {
+      const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'page');
+      const { server, deps } = makeServer(origin, fakeDeps(), () => true, 0);
+
+      const response = await server(req('/page'), '/page');
+      expect(response.headers.get('x-astro-cache')).toBe('MISS');
+      expect(await response.text()).toBe('page');
+      await server.shutdown();
+
+      expect(deps.fs.files.size).toBe(0);
+    });
   });
 
   describe('revalidate page', () => {
@@ -483,6 +520,26 @@ describe('Cache', () => {
       expect(statuses).toContain('BYPASS');
       expect(origin).toHaveBeenCalledTimes(2);
     });
+
+    test('renders different query strings separately', async () => {
+      const origin = mock(
+        async (request: Request) =>
+          new Response(new URL(request.url).search, {
+            headers: { 'cache-control': 's-maxage=60' },
+          }),
+      );
+      const { server } = makeServer(origin);
+      const keys = ['/blog?page=1', '/blog?page=2'];
+
+      const bodies = await Promise.all(
+        [...keys, ...keys].map(async (key) =>
+          (await server(req(key), key)).text(),
+        ),
+      );
+
+      expect(bodies).toEqual(['?page=1', '?page=2', '?page=1', '?page=2']);
+      expect(origin).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('serve image', () => {
@@ -547,6 +604,29 @@ describe('Cache', () => {
       expect(await h2.text()).toBe('img-2');
       expect(origin).toHaveBeenCalledTimes(2);
     });
+
+    test('keeps many image variants within the disk limit', async () => {
+      const origin = makeOrigin({ 'cache-control': 'max-age=60' }, 'image');
+      const limit = 5000;
+      const deps = fakeDeps();
+      const { server } = makeServer(origin, deps, () => true, limit);
+      const keyOf = (width: number) => `/_image?href=a.png&w=${width}`;
+
+      for (let width = 1; width <= 50; width++) {
+        await readStatus(server, keyOf(width));
+        await readStatus(server, keyOf(1));
+        await server.shutdown();
+        const files = [...deps.fs.files.values()];
+        const bytes = files.reduce((sum, data) => sum + data.length, 0);
+        expect(bytes, `width ${width}`).toBeLessThanOrEqual(limit);
+      }
+
+      // A new server has nothing in memory, so its hits come from disk.
+      const { server: restarted } = makeServer(origin, deps, () => true, limit);
+      expect(await readStatus(restarted, keyOf(1))).toBe('HIT');
+      expect(await readStatus(restarted, keyOf(50))).toBe('HIT');
+      expect(await readStatus(restarted, keyOf(2))).toBe('MISS');
+    });
   });
 
   describe('expire entries', () => {
@@ -591,6 +671,65 @@ describe('Cache', () => {
       expect(
         (await server(req(imgKey), imgKey)).headers.get('x-astro-cache'),
       ).toBe('HIT');
+    });
+
+    test('removes all query variants of a path', async () => {
+      const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'page');
+      const { server } = makeServer(origin);
+      const variants = ['/blog', '/blog?page=1', '/%62log?page=2'];
+      const others = ['/blog/post', '/blog%3Fpage=2'];
+      for (const key of [...variants, ...others]) await readStatus(server, key);
+
+      await server.cache.expire('/blog');
+
+      for (const key of variants) {
+        expect(await readStatus(server, key), key).toBe('MISS');
+      }
+      for (const key of others) {
+        expect(await readStatus(server, key), key).toBe('HIT');
+      }
+    });
+
+    test('removes all images with the image route', async () => {
+      const origin = makeOrigin({ 'cache-control': 'max-age=60' }, 'image');
+      const { server } = makeServer(origin);
+      const key = '/_image?href=a.png';
+      await readStatus(server, key);
+
+      await server.cache.expire(IMAGE_ROUTE);
+
+      expect(await readStatus(server, key)).toBe('MISS');
+    });
+
+    test('removes stored entries right after a restart', async () => {
+      const calls = [
+        (server: Server) => server.cache.expire('/page'),
+        (server: Server) => server.cache.expireAll(),
+      ];
+      for (const expire of calls) {
+        const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'page');
+        const deps = fakeDeps();
+        const { server: stopped } = makeServer(origin, deps);
+        await readStatus(stopped, '/page');
+        await stopped.shutdown();
+
+        const { server } = makeServer(origin, deps);
+        await expire(server);
+
+        expect(await readStatus(server, '/page')).toBe('MISS');
+      }
+    });
+
+    test('removes a page when its file cannot be deleted', async () => {
+      const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'page');
+      const { server, deps } = makeServer(origin);
+      await readStatus(server, '/page');
+      await server.shutdown();
+      deps.fs.failOnce('remove');
+
+      await server.cache.expire('/page');
+
+      expect(await readStatus(server, '/page')).toBe('MISS');
     });
   });
 

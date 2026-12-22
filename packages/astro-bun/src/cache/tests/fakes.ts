@@ -2,7 +2,10 @@ import type { Clock, FileSystem, StoreDeps } from '../store.ts';
 
 type FakeFileSystem = FileSystem & {
   files: Map<string, string>;
-  failOnce: (op: 'read' | 'write' | 'remove' | 'mkdir', match?: string) => void;
+  failOnce: (
+    op: 'read' | 'write' | 'remove' | 'mkdir' | 'removeDir',
+    match?: string,
+  ) => void;
 };
 
 function createFakeFileSystem(): FakeFileSystem {
@@ -39,10 +42,20 @@ function createFakeFileSystem(): FakeFileSystem {
     async exists(path) {
       return files.has(path);
     },
+    async list(path) {
+      const prefix = `${path}/`;
+      return [...files]
+        .filter(([file]) => file.startsWith(prefix))
+        .map(([file, data]) => ({
+          name: file.slice(prefix.length),
+          size: Buffer.byteLength(data),
+        }));
+    },
     async mkdir(path) {
       checkFail('mkdir', path);
     },
     async removeDir(path) {
+      checkFail('removeDir', path);
       const prefix = path.endsWith('/') ? path : `${path}/`;
       for (const f of [...files.keys()]) {
         if (f === path || f.startsWith(prefix)) files.delete(f);

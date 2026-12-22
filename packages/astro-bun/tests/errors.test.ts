@@ -82,7 +82,11 @@ function astroModules({
   return {
     'virtual:@scale.digital/astro-bun/config': `
       export default ${JSON.stringify({
-        cache: cache && { maxByteSize: 1024 * 1024, warmOnInit: false },
+        cache: cache && {
+          maxByteSize: 1024 * 1024,
+          maxDiskByteSize: 1024 * 1024,
+          warmOnInit: false,
+        },
         imageEndpointRoute: '/_image',
         staticCacheControl,
         host: '127.0.0.1',
