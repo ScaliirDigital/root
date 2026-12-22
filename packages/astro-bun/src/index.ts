@@ -153,7 +153,9 @@ export default function bun(
       'astro:build:done': async ({ logger }) => {
         if (!config || !adapterDir) return;
 
-        const clientDir = new URL(config.build.client, config.outDir);
+        const clientDir = fileURLToPath(
+          new URL(config.build.client, config.outDir),
+        );
         await mkdir(adapterDir, { recursive: true });
 
         let serializedRouteHeaders:
@@ -171,7 +173,7 @@ export default function bun(
         }
 
         await generateStaticManifest(
-          clientDir.pathname,
+          clientDir,
           adapterDir,
           config.build.assets,
           serializedRouteHeaders,
@@ -180,9 +182,8 @@ export default function bun(
 
         if (compress) {
           const start = performance.now();
-          const { fileCount, bytesSaved } = await compressStaticAssets(
-            clientDir.pathname,
-          );
+          const { fileCount, bytesSaved } =
+            await compressStaticAssets(clientDir);
           const elapsed = ((performance.now() - start) / 1000).toFixed(2);
           const savedKiB = Math.round(bytesSaved / 1024);
           logger.info(

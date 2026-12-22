@@ -29,7 +29,8 @@ let clientDir: string;
 let adapterDir: string;
 
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'astro-bun-integration-'));
+  // The space and the umlaut cover project paths that a URL encodes.
+  root = await mkdtemp(join(tmpdir(), 'astro bun café-'));
   clientDir = join(root, 'dist', 'client');
   adapterDir = join(root, 'dist', 'server', '.astro-bun-adapter');
   await mkdir(clientDir, { recursive: true });
