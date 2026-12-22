@@ -1,5 +1,23 @@
 # @scale.digital/astro-bun
 
+## astro-bun 0.1.3
+
+### Available on
+
+| Packages |
+| :--- |
+| [![npm](https://img.shields.io/badge/npm-0.1.3-CB3837?logo=npm&logoColor=white)](https://www.npmjs.com/package/%40scale.digital/astro-bun/v/0.1.3) |
+
+### Contributors
+
+[@SchahinRohani](https://github.com/SchahinRohani) · **1 commit**
+
+### Changes
+
+#### 🐛 Fixes
+
+- keep static serving inside client directory by [@SchahinRohani](https://github.com/SchahinRohani) ([cbd6d37](https://github.com/ScaliirDigital/root/commit/cbd6d37c911b3f78a170622d332be84b4c5e725c))
+
 ## 0.1.2
 
 ### Patch Changes
