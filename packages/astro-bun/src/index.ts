@@ -40,6 +40,7 @@ function getAdapter(): AstroAdapter {
 
 export type CacheConfig = {
   maxByteSize?: number;
+  maxDiskByteSize?: number;
   cacheDir?: string;
   warmOnInit?: boolean;
 };
@@ -139,6 +140,8 @@ export default function bun(
             !isDevMode && adapterConfig?.cache
               ? {
                   maxByteSize: cacheConfig.maxByteSize ?? 50 * 1024 * 1024,
+                  maxDiskByteSize:
+                    cacheConfig.maxDiskByteSize ?? 512 * 1024 * 1024,
                   cacheDir: cacheConfig.cacheDir,
                   warmOnInit: cacheConfig.warmOnInit ?? false,
                 }

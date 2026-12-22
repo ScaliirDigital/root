@@ -6,9 +6,10 @@ import { createApp } from 'astro/app/entrypoint';
 import { setGetEnv } from 'astro/env/setup';
 import { registerCache } from './cache';
 import { buildImageCacheKey } from './cache/images.ts';
+import { buildPageCacheKey } from './cache/pages.ts';
 import { createCacheServer } from './cache/serve.ts';
 import { resolveCompressed } from './compression/serve.ts';
-import { findAdapterDir, isServableFile } from './paths.ts';
+import { decodePathname, findAdapterDir, isServableFile } from './paths.ts';
 import type { AdapterOptions, CacheServer, ManifestEntry } from './types.ts';
 
 const CACHE_HEADER = 'x-astro-cache';
@@ -34,6 +35,10 @@ const staticManifest = new Map<string, ManifestEntry>(
     JSON.parse(readFileSync(join(adapterDir, 'static-manifest.json'), 'utf-8')),
   ),
 );
+
+/** The image route as it appears in the path of a request URL. */
+const imageEndpointPath = new URL(config.imageEndpointRoute, 'http://localhost')
+  .pathname;
 
 /** Responses that contain a prerendered error page. The cache skips them. */
 const errorPageResponses = new WeakSet<Response>();
@@ -115,10 +120,11 @@ if (config.cache) {
     origin: ssrHandler,
     isStorable: (response) => !errorPageResponses.has(response),
     maxByteSize: config.cache.maxByteSize,
+    maxDiskByteSize: config.cache.maxDiskByteSize,
     cacheDir,
     buildId,
     warmOnInit: config.cache.warmOnInit,
-    imageEndpointRoute: config.imageEndpointRoute,
+    imageEndpointRoute: imageEndpointPath,
   });
   registerCache(cacheServer.cache);
 
@@ -140,16 +146,6 @@ const host =
       ? '0.0.0.0'
       : 'localhost'
     : config.host);
-
-/** Decode a URL pathname. Returns `undefined` if it cannot name a resource. */
-function decodePathname(pathname: string): string | undefined {
-  try {
-    const decoded = decodeURIComponent(pathname);
-    return decoded.includes('\0') ? undefined : decoded;
-  } catch {
-    return undefined;
-  }
-}
 
 export const server = Bun.serve({
   port,
@@ -218,9 +214,10 @@ export const server = Bun.serve({
       return response;
     }
 
-    const cacheKey = pathname.startsWith(config.imageEndpointRoute)
-      ? buildImageCacheKey(pathname, url.searchParams)
-      : pathname;
+    const cacheKey =
+      url.pathname === imageEndpointPath
+        ? buildImageCacheKey(url.pathname, url.searchParams)
+        : buildPageCacheKey(url);
     return cacheServer(request, cacheKey, clientAddress);
   },
 });

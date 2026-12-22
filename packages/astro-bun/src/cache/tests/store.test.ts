@@ -1,9 +1,15 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CacheEntry } from '../../types.ts';
-import { __test__, createCacheStore, defaultDeps } from '../store.ts';
+import {
+  __test__,
+  createCacheStore,
+  defaultDeps,
+  type StoreDeps,
+  type StoreOptions,
+} from '../store.ts';
 import { BUILD_ID, CACHE_DIR, fakeDeps } from './fakes.ts';
 
 function entry(size: number, overrides: Partial<CacheEntry> = {}): CacheEntry {
@@ -23,6 +29,82 @@ function tmpDir() {
     tmpdir(),
     `store-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
   );
+}
+
+type FakeDeps = ReturnType<typeof fakeDeps>;
+
+const ENTRIES_DIR = `${CACHE_DIR}/${BUILD_ID}/entries`;
+const INDEX_PATH = `${CACHE_DIR}/${BUILD_ID}/index.json`;
+const MANIFEST_PATH = `${CACHE_DIR}/manifest.json`;
+
+/** File size of `entry(50)`. */
+const FILE_SIZE = Buffer.byteLength(__test__.encodeEntry(entry(50)));
+/** Room for two files of that size, the index and the build list. */
+const TWO_FILES = 2 * FILE_SIZE + 100;
+
+function openStore(deps: StoreDeps, options: Partial<StoreOptions> = {}) {
+  return createCacheStore(
+    {
+      maxByteSize: 1024,
+      maxDiskByteSize: 1024 * 1024,
+      cacheDir: CACHE_DIR,
+      buildId: BUILD_ID,
+      warmOnInit: false,
+      ...options,
+    },
+    deps,
+  );
+}
+
+function hasEntryFile(deps: FakeDeps, key: string): boolean {
+  return deps.fs.files.has(`${ENTRIES_DIR}/h_${key}.json`);
+}
+
+function diskBytes(deps: FakeDeps): number {
+  let bytes = 0;
+  for (const data of deps.fs.files.values()) bytes += Buffer.byteLength(data);
+  return bytes;
+}
+
+/** Record the size of all files after every write. */
+function recordDiskBytes(deps: FakeDeps): number[] {
+  const sizes: number[] = [];
+  const write = deps.fs.write;
+  deps.fs.write = async (path, data) => {
+    await write(path, data);
+    sizes.push(diskBytes(deps));
+  };
+  return sizes;
+}
+
+/** Hold back an operation on one file until `release` is called. */
+function pauseFile(deps: FakeDeps, op: 'read' | 'write', match: string) {
+  const started = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  const pause = async (path: string) => {
+    if (!path.includes(match)) return;
+    started.resolve();
+    await released.promise;
+  };
+  const { read, write } = deps.fs;
+  if (op === 'read') {
+    deps.fs.read = async (path) => {
+      const data = await read(path);
+      await pause(path);
+      return data;
+    };
+  } else {
+    deps.fs.write = async (path, data) => {
+      await pause(path);
+      await write(path, data);
+    };
+  }
+  return { started: started.promise, release: () => released.resolve() };
+}
+
+/** Let all started disk changes finish without saving the index. */
+function settle(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 describe('Cache', () => {
@@ -90,6 +172,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -106,6 +189,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -114,9 +198,9 @@ describe('Cache', () => {
       );
       await store.set('a', entry(50));
       await store.set('b', entry(50));
-      expect(store.keys.has('a')).toBe(true);
-      expect(store.keys.has('b')).toBe(true);
-      expect(store.keys.size).toBe(2);
+      expect((await store.keys()).has('a')).toBe(true);
+      expect((await store.keys()).has('b')).toBe(true);
+      expect((await store.keys()).size).toBe(2);
       await store.destroy();
     });
 
@@ -124,6 +208,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 100,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -132,7 +217,7 @@ describe('Cache', () => {
       );
       await store.set('huge', entry(200));
       expect(await store.get('huge')).toBeUndefined();
-      expect(store.keys.has('huge')).toBe(false);
+      expect((await store.keys()).has('huge')).toBe(false);
       await store.destroy();
     });
 
@@ -140,6 +225,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -161,6 +247,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -178,6 +265,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -185,10 +273,12 @@ describe('Cache', () => {
         deps,
       );
       await store.set('a', entry(100));
+      await store.save();
       expect(
         deps.fs.files.has(`${CACHE_DIR}/${BUILD_ID}/entries/h_a.json`),
       ).toBe(true);
       await store.delete('a');
+      await store.save();
       expect(
         deps.fs.files.has(`${CACHE_DIR}/${BUILD_ID}/entries/h_a.json`),
       ).toBe(false);
@@ -200,6 +290,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -209,6 +300,309 @@ describe('Cache', () => {
       await store.delete('never-set');
       await store.destroy();
     });
+
+    test('never brings back an entry deleted during a write', async () => {
+      const deps = fakeDeps();
+      const { started, release } = pauseFile(deps, 'write', 'h_a.json');
+      const store = openStore(deps);
+
+      await store.set('a', entry(50));
+      await started;
+      await store.delete('a');
+      release();
+      await store.save();
+
+      expect(hasEntryFile(deps, 'a')).toBe(false);
+      expect(await store.get('a')).toBeUndefined();
+      expect((await store.keys()).size).toBe(0);
+      await store.destroy();
+    });
+
+    test('never brings back an entry deleted during a read', async () => {
+      const deps = fakeDeps();
+      const store1 = openStore(deps);
+      await store1.set('a', entry(50));
+      await store1.destroy();
+
+      const { started, release } = pauseFile(deps, 'read', 'h_a.json');
+      const store2 = openStore(deps);
+      const reading = store2.get('a');
+      await started;
+      await store2.delete('a');
+      release();
+
+      expect(await reading).toBeUndefined();
+      expect(await store2.get('a')).toBeUndefined();
+      expect((await store2.keys()).size).toBe(0);
+      await store2.destroy();
+    });
+  });
+
+  describe('limit disk size', () => {
+    test('deletes the least recently used entries', async () => {
+      const deps = fakeDeps();
+      const sizes = recordDiskBytes(deps);
+      const maxDiskByteSize = 1500;
+      // Memory holds one entry, so the others come from disk.
+      const store = openStore(deps, { maxByteSize: 50, maxDiskByteSize });
+
+      await store.set('popular', entry(50));
+      for (let i = 0; i < 30; i++) {
+        await store.set(`page${i}`, entry(50));
+        await store.save();
+        expect(await store.get('popular')).toBeDefined();
+      }
+
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(maxDiskByteSize);
+      expect(hasEntryFile(deps, 'popular')).toBe(true);
+      expect(hasEntryFile(deps, 'page29')).toBe(true);
+      expect(await store.get('page0')).toBeUndefined();
+      await store.destroy();
+    });
+
+    test('rejects an entry whose file exceeds the limit', async () => {
+      const deps = fakeDeps();
+      const store = openStore(deps, { maxDiskByteSize: 1000 });
+
+      await store.set('a', entry(1, { headers: [['x-a', 'a'.repeat(1000)]] }));
+      await store.save();
+
+      expect(await store.get('a')).toBeUndefined();
+      expect(hasEntryFile(deps, 'a')).toBe(false);
+      await store.destroy();
+    });
+
+    test('counts the index file', async () => {
+      const deps = fakeDeps();
+      const sizes = recordDiskBytes(deps);
+      const maxDiskByteSize = 5000;
+      const store = openStore(deps, { maxDiskByteSize });
+
+      for (let i = 0; i < 20; i++) {
+        await store.set(`${i}${'k'.repeat(300)}`, entry(1));
+        await store.save();
+      }
+
+      const indexSize = deps.fs.files.get(INDEX_PATH)?.length ?? 0;
+      expect(indexSize).toBeGreaterThan(maxDiskByteSize / 2);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(maxDiskByteSize);
+      await store.destroy();
+    });
+
+    test('keeps the order of use after a restart', async () => {
+      const deps = fakeDeps();
+      const store1 = openStore(deps);
+      for (const key of ['a', 'b', 'c']) await store1.set(key, entry(50));
+      await store1.save();
+      await store1.get('a');
+      await store1.save();
+
+      const store2 = openStore(deps, { maxDiskByteSize: TWO_FILES });
+      await store2.keys();
+      await store2.save();
+
+      expect(hasEntryFile(deps, 'a')).toBe(true);
+      expect(hasEntryFile(deps, 'b')).toBe(false);
+      expect(hasEntryFile(deps, 'c')).toBe(true);
+      await store2.destroy();
+    });
+
+    test('deletes files missing from the index', async () => {
+      const deps = fakeDeps();
+      const store1 = openStore(deps);
+      await store1.set('listed', entry(50));
+      await store1.save();
+      await store1.set('unlisted', entry(50));
+      await settle();
+      expect(hasEntryFile(deps, 'unlisted')).toBe(true);
+
+      const store2 = openStore(deps);
+      expect([...(await store2.keys())]).toEqual(['listed']);
+      await store2.save();
+
+      expect(hasEntryFile(deps, 'listed')).toBe(true);
+      expect(hasEntryFile(deps, 'unlisted')).toBe(false);
+      await store2.destroy();
+    });
+
+    test('stays within the limit after a crash', async () => {
+      for (const damagedIndex of [undefined, '{"h_a']) {
+        const deps = fakeDeps();
+        const sizes = recordDiskBytes(deps);
+        const options = { maxDiskByteSize: 1500 };
+        const store1 = openStore(deps, options);
+        for (let i = 0; i < 4; i++) await store1.set(`old${i}`, entry(50));
+        await store1.save();
+        for (let i = 4; i < 8; i++) await store1.set(`old${i}`, entry(50));
+        await settle();
+        if (damagedIndex) deps.fs.files.set(INDEX_PATH, damagedIndex);
+
+        const store2 = openStore(deps, options);
+        for (let i = 0; i < 20; i++) await store2.set(`new${i}`, entry(50));
+        await store2.save();
+
+        expect(Math.max(...sizes), damagedIndex).toBeLessThanOrEqual(1500);
+        expect(hasEntryFile(deps, 'new19'), damagedIndex).toBe(true);
+        await store2.destroy();
+      }
+    });
+
+    test('counts a file until its deletion succeeds', async () => {
+      const deps = fakeDeps();
+      const sizes = recordDiskBytes(deps);
+      const store = openStore(deps, { maxDiskByteSize: TWO_FILES });
+      await store.set('a', entry(50));
+      await store.set('b', entry(50));
+      await store.save();
+
+      // Once for the deletion and once for the retry before the next write.
+      deps.fs.failOnce('remove', 'h_a.json');
+      deps.fs.failOnce('remove', 'h_a.json');
+      await store.delete('a');
+      await store.set('c', entry(50));
+      await store.save();
+      expect(hasEntryFile(deps, 'a')).toBe(true);
+      expect(hasEntryFile(deps, 'b')).toBe(false);
+      expect(hasEntryFile(deps, 'c')).toBe(true);
+
+      await store.set('d', entry(50));
+      await store.save();
+      expect(hasEntryFile(deps, 'a')).toBe(false);
+      expect(hasEntryFile(deps, 'c')).toBe(true);
+      expect(hasEntryFile(deps, 'd')).toBe(true);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(TWO_FILES);
+      await store.destroy();
+    });
+
+    test('stops writing when no file can be deleted', async () => {
+      const deps = fakeDeps();
+      deps.fs.remove = async () => {
+        throw new Error('fake remove failure');
+      };
+      const store = openStore(deps, { maxDiskByteSize: TWO_FILES });
+      const keys = ['a', 'b', 'c', 'd', 'e'];
+
+      for (const key of keys) await store.set(key, entry(50));
+      await store.save();
+
+      expect(keys.filter((key) => hasEntryFile(deps, key))).toEqual(['a', 'b']);
+      expect(diskBytes(deps)).toBeLessThanOrEqual(TWO_FILES);
+      for (const key of keys) {
+        expect(await store.get(key), key).toBeDefined();
+      }
+      await store.destroy();
+    });
+
+    test('frees the space of deleted entries in the index file', async () => {
+      const oldKeys = [0, 1, 2, 3].map((i) => `${i}${'k'.repeat(500)}`);
+      // Too large to fit next to the old index, even without any other entry.
+      const large = entry(1, { headers: [['x-a', 'a'.repeat(1000)]] });
+
+      for (const indexWriteFails of [false, true]) {
+        const deps = fakeDeps();
+        const sizes = recordDiskBytes(deps);
+        const store = openStore(deps, { maxDiskByteSize: 5000 });
+        for (const key of oldKeys) await store.set(key, entry(1));
+        await store.save();
+        expect(oldKeys.every((key) => hasEntryFile(deps, key))).toBe(true);
+
+        if (indexWriteFails) deps.fs.failOnce('write', 'index.json');
+        await store.set('large', large);
+        await store.save();
+
+        expect(hasEntryFile(deps, 'large')).toBe(!indexWriteFails);
+        expect(await store.get('large')).toBeDefined();
+        expect(oldKeys.map((key) => hasEntryFile(deps, key))).toEqual([
+          false,
+          true,
+          true,
+          true,
+        ]);
+        expect(Math.max(...sizes)).toBeLessThanOrEqual(5000);
+        await store.destroy();
+      }
+    });
+
+    test('counts a read during a pending write as use', async () => {
+      const deps = fakeDeps();
+      const { started, release } = pauseFile(deps, 'write', 'h_a.json');
+      const store = openStore(deps, { maxDiskByteSize: TWO_FILES });
+
+      await store.set('a', entry(50));
+      await started;
+      await store.set('b', entry(50));
+      await store.get('a');
+      await store.set('c', entry(50));
+      release();
+      await store.save();
+
+      expect(hasEntryFile(deps, 'a')).toBe(true);
+      expect(hasEntryFile(deps, 'b')).toBe(false);
+      expect(hasEntryFile(deps, 'c')).toBe(true);
+      await store.destroy();
+    });
+
+    test('keeps files used more recently than a pending entry', async () => {
+      const deps = fakeDeps();
+      const { started, release } = pauseFile(deps, 'write', 'h_a.json');
+      const store = openStore(deps, { maxDiskByteSize: TWO_FILES });
+
+      await store.set('a', entry(50));
+      await started;
+      await store.set('b', entry(50));
+      await store.set('c', entry(50));
+      await store.get('a');
+      await store.get('b');
+      release();
+      await store.save();
+
+      expect(hasEntryFile(deps, 'a')).toBe(true);
+      expect(hasEntryFile(deps, 'b')).toBe(true);
+      expect(hasEntryFile(deps, 'c')).toBe(false);
+      expect(await store.get('c')).toBeDefined();
+      await store.destroy();
+    });
+
+    test('keeps no files with a limit of zero', async () => {
+      const deps = fakeDeps();
+      for (const buildId of ['old-build', BUILD_ID]) {
+        const store = openStore(deps, { buildId });
+        await store.set('a', entry(50));
+        await store.destroy();
+      }
+      expect(deps.fs.files.size).toBeGreaterThan(0);
+
+      const store = openStore(deps, { maxDiskByteSize: 0 });
+      expect(await store.get('a')).toBeUndefined();
+      await store.set('a', entry(50));
+      await store.destroy();
+
+      expect(await store.get('a')).toBeUndefined();
+      expect([...deps.fs.files.keys()]).toEqual([]);
+    });
+
+    test('retries a failed removal with a limit of zero', async () => {
+      const options = { buildId: 'new-build', maxDiskByteSize: 0 };
+      for (const [op, match] of [
+        ['removeDir', BUILD_ID],
+        ['removeDir', 'new-build'],
+        ['remove', 'manifest.json'],
+      ] as const) {
+        const deps = fakeDeps();
+        const oldStore = openStore(deps);
+        await oldStore.set('a', entry(50));
+        await oldStore.destroy();
+
+        deps.fs.failOnce(op, match);
+        const store1 = openStore(deps, options);
+        expect(await store1.get('a')).toBeUndefined();
+        expect(deps.fs.files.has(MANIFEST_PATH), match).toBe(true);
+
+        const store2 = openStore(deps, options);
+        expect(await store2.get('a')).toBeUndefined();
+        expect(deps.fs.files.size, match).toBe(0);
+      }
+    });
   });
 
   describe('evict entries', () => {
@@ -217,6 +611,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -226,6 +621,7 @@ describe('Cache', () => {
       await store.set('a', entry(100));
       await store.set('b', entry(100));
       await store.set('c', entry(100)); // evicts 'a' from memory
+      await store.save();
 
       // 'a' still on disk
       expect(
@@ -242,6 +638,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -275,6 +672,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -299,6 +697,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -326,6 +725,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -346,6 +746,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -370,6 +771,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -385,6 +787,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -393,8 +796,8 @@ describe('Cache', () => {
       );
       // Force ready
       await store2.get('__force_ready__');
-      expect(store2.keys.has('a')).toBe(true);
-      expect(store2.keys.has('b')).toBe(true);
+      expect((await store2.keys()).has('a')).toBe(true);
+      expect((await store2.keys()).has('b')).toBe(true);
 
       const a = await store2.get('a');
       expect(a?.body.byteLength).toBe(50);
@@ -406,6 +809,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -413,7 +817,7 @@ describe('Cache', () => {
         deps,
       );
       expect(await store.get('a')).toBeUndefined();
-      expect(store.keys.size).toBe(0);
+      expect((await store.keys()).size).toBe(0);
       await store.destroy();
     });
 
@@ -427,6 +831,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -434,7 +839,7 @@ describe('Cache', () => {
         deps,
       );
       expect(await store.get('a')).toBeUndefined();
-      expect(store.keys.size).toBe(0);
+      expect((await store.keys()).size).toBe(0);
       await store.destroy();
     });
 
@@ -443,6 +848,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -459,6 +865,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -474,6 +881,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -490,6 +898,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -497,6 +906,40 @@ describe('Cache', () => {
         deps,
       );
       expect(await store2.get('a')).toBeUndefined();
+      await store2.destroy();
+    });
+
+    test('ignores an index with unexpected content', async () => {
+      for (const index of ['null', '["a"]', '{"h_a":1}']) {
+        const deps = fakeDeps();
+        deps.fs.files.set(INDEX_PATH, index);
+        deps.fs.files.set(
+          `${ENTRIES_DIR}/h_a.json`,
+          __test__.encodeEntry(entry(50)),
+        );
+
+        const store = openStore(deps);
+
+        expect((await store.keys()).size, index).toBe(0);
+        await store.set('a', entry(10));
+        expect((await store.get('a'))?.body.byteLength, index).toBe(10);
+        await store.destroy();
+      }
+    });
+
+    test('deletes a corrupted entry file', async () => {
+      const deps = fakeDeps();
+      const store1 = openStore(deps);
+      await store1.set('a', entry(50));
+      await store1.destroy();
+      deps.fs.files.set(`${ENTRIES_DIR}/h_a.json`, 'garbage');
+
+      const store2 = openStore(deps);
+      expect(await store2.get('a')).toBeUndefined();
+      await store2.save();
+
+      expect(hasEntryFile(deps, 'a')).toBe(false);
+      expect(deps.fs.files.get(INDEX_PATH)).toBe('{}');
       await store2.destroy();
     });
   });
@@ -507,6 +950,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -520,6 +964,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: true,
@@ -549,6 +994,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 10_000,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -563,6 +1009,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 300,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: true,
@@ -573,7 +1020,7 @@ describe('Cache', () => {
       await new Promise((r) => setImmediate(r));
       await new Promise((r) => setImmediate(r));
       // All 20 keys still tracked (persisted), but memory budget caps loaded count
-      expect(store2.keys.size).toBe(20);
+      expect((await store2.keys()).size).toBe(20);
       await store2.destroy();
     });
 
@@ -582,6 +1029,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 4096,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -596,6 +1044,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 4096,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: true,
@@ -615,6 +1064,30 @@ describe('Cache', () => {
       await new Promise((r) => setImmediate(r));
       await store2.destroy();
     });
+
+    test('loads the most recently used entries first', async () => {
+      const deps = fakeDeps();
+      const store1 = openStore(deps, { maxByteSize: 10_000 });
+      for (let i = 0; i < 10; i++) await store1.set(`k${i}`, entry(100));
+      await store1.save();
+      await store1.get('k0');
+      await store1.destroy();
+
+      const store2 = openStore(deps, { maxByteSize: 200, warmOnInit: true });
+      await store2.keys();
+      await settle();
+
+      const reads: string[] = [];
+      const { read } = deps.fs;
+      deps.fs.read = async (path) => {
+        reads.push(path);
+        return read(path);
+      };
+      expect(await store2.get('k0')).toBeDefined();
+      expect(await store2.get('k9')).toBeDefined();
+      expect(reads).toEqual([]);
+      await store2.destroy();
+    });
   });
 
   describe('remove old builds', () => {
@@ -624,6 +1097,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: 'old-build',
           warmOnInit: false,
@@ -639,6 +1113,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: 'new-build',
           warmOnInit: false,
@@ -657,6 +1132,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -670,6 +1146,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -688,6 +1165,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -708,6 +1186,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -717,6 +1196,55 @@ describe('Cache', () => {
       await store.set('a', entry(50));
       expect(await store.get('a')).toBeDefined();
       await store.destroy();
+    });
+
+    test('retries a failed removal on the next start', async () => {
+      const deps = fakeDeps();
+      const oldStore = openStore(deps, { buildId: 'old-build' });
+      await oldStore.set('a', entry(50));
+      await oldStore.destroy();
+      const oldIndexPath = `${CACHE_DIR}/old-build/index.json`;
+
+      deps.fs.failOnce('removeDir', 'old-build');
+      const store1 = openStore(deps);
+      await store1.set('a', entry(50));
+      expect(await store1.get('a')).toBeDefined();
+      await store1.destroy();
+      expect(deps.fs.files.has(oldIndexPath)).toBe(true);
+
+      const store2 = openStore(deps);
+      expect(await store2.get('a')).toBeDefined();
+      expect(deps.fs.files.has(oldIndexPath)).toBe(false);
+      expect(deps.fs.files.get(MANIFEST_PATH)).toBe(
+        JSON.stringify({ buildIds: [BUILD_ID] }),
+      );
+      await store2.destroy();
+    });
+
+    test('accepts a build list with unexpected content', async () => {
+      const manifests = [
+        'null',
+        '{}',
+        '{"buildIds":"old-build"}',
+        '{"buildIds":[1,null,""]}',
+      ];
+      for (const manifest of manifests) {
+        const deps = fakeDeps();
+        const otherPath = `${CACHE_DIR}/other.txt`;
+        deps.fs.files.set(MANIFEST_PATH, manifest);
+        deps.fs.files.set(otherPath, 'not from the cache');
+
+        const store = openStore(deps);
+        await store.set('a', entry(50));
+
+        expect(await store.get('a'), manifest).toBeDefined();
+        // An empty ID must not stand for the whole cache directory.
+        expect(deps.fs.files.has(otherPath), manifest).toBe(true);
+        expect(deps.fs.files.get(MANIFEST_PATH), manifest).toBe(
+          JSON.stringify({ buildIds: [BUILD_ID] }),
+        );
+        await store.destroy();
+      }
     });
   });
 
@@ -728,6 +1256,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -746,6 +1275,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -763,6 +1293,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -781,6 +1312,7 @@ describe('Cache', () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -810,6 +1342,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -823,6 +1356,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -859,6 +1393,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -872,6 +1407,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 200,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -893,6 +1429,7 @@ describe('Cache', () => {
       const store1 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -906,6 +1443,7 @@ describe('Cache', () => {
       const store2 = createCacheStore(
         {
           maxByteSize: 1024,
+          maxDiskByteSize: 1024 * 1024,
           cacheDir: CACHE_DIR,
           buildId: BUILD_ID,
           warmOnInit: false,
@@ -930,6 +1468,7 @@ describe('Cache', () => {
       const dir = tmpDir();
       const store = createCacheStore({
         maxByteSize: 1024,
+        maxDiskByteSize: 1024 * 1024,
         cacheDir: dir,
         buildId: BUILD_ID,
         warmOnInit: false,
@@ -959,6 +1498,7 @@ describe('Cache', () => {
       // Reload from disk
       const store2 = createCacheStore({
         maxByteSize: 1024,
+        maxDiskByteSize: 1024 * 1024,
         cacheDir: dir,
         buildId: BUILD_ID,
         warmOnInit: true,
@@ -1011,6 +1551,54 @@ describe('Cache', () => {
       await deps.fs.removeDir(sub);
       expect(await deps.fs.exists(join(sub, 'a.txt'))).toBe(false);
       expect(await deps.fs.exists(sub)).toBe(false);
+    });
+
+    test('lists files with their size', async () => {
+      const { fs } = defaultDeps();
+      const dir = tmpDir();
+      await fs.mkdir(dir);
+      await fs.write(join(dir, 'a.txt'), 'é');
+      await fs.write(join(dir, 'b.txt'), '');
+
+      const files = await fs.list(dir);
+
+      expect(files.sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+        { name: 'a.txt', size: 2 },
+        { name: 'b.txt', size: 0 },
+      ]);
+      await fs.removeDir(dir);
+    });
+
+    test('writes nothing into a missing directory', async () => {
+      const { fs } = defaultDeps();
+      const dir = tmpDir();
+
+      await expect(fs.write(join(dir, 'a.txt'), 'a')).rejects.toThrow('ENOENT');
+
+      expect(existsSync(dir)).toBe(false);
+    });
+
+    test('keeps the files within the limit', async () => {
+      const dir = tmpDir();
+      const options = { cacheDir: dir, maxDiskByteSize: 3000 };
+      const measure = () =>
+        readdirSync(dir, { recursive: true, encoding: 'utf8' })
+          .map((name) => statSync(join(dir, name)))
+          .filter((stats) => stats.isFile())
+          .reduce((sum, stats) => sum + stats.size, 0);
+
+      for (const run of ['first', 'second']) {
+        const store = openStore(defaultDeps(), options);
+        for (let i = 0; i < 30; i++) {
+          await store.set(`${run}${i}`, entry(50));
+          await store.save();
+          expect(measure(), `${run} ${i}`).toBeLessThanOrEqual(3000);
+        }
+        // The limit leaves room for several entries.
+        expect(measure(), run).toBeGreaterThan(1500);
+        await store.destroy();
+      }
+      rmSync(dir, { recursive: true });
     });
   });
 

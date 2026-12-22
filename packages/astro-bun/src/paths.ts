@@ -39,3 +39,13 @@ export function isServableFile(clientDir: string, path: string): boolean {
     return false;
   }
 }
+
+/** Decode a URL pathname. Returns `undefined` if it cannot name a resource. */
+export function decodePathname(pathname: string): string | undefined {
+  try {
+    const decoded = decodeURIComponent(pathname);
+    return decoded.includes('\0') ? undefined : decoded;
+  } catch {
+    return undefined;
+  }
+}

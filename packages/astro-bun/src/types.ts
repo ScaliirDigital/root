@@ -22,7 +22,10 @@ export type AdapterOptions = {
 
 /** Resolved cache configuration. */
 export type CacheOptions = {
+  /** Limit for the entries in memory, in bytes. */
   maxByteSize: number;
+  /** Limit for the total size of all cache files on disk, in bytes. */
+  maxDiskByteSize: number;
   cacheDir?: string;
   warmOnInit: boolean;
 };
@@ -50,7 +53,11 @@ export type StaticManifest = Record<string, ManifestEntry>;
 
 /** Minimal control surface for on-demand cache expiration. */
 export type CacheControl = {
-  expire: (key: string) => Promise<void>;
+  /**
+   * Delete all query variants of a page. `pathname` is a decoded path without
+   * a query, for example `/café`.
+   */
+  expire: (pathname: string) => Promise<void>;
   expireAll: () => Promise<void>;
 };
 

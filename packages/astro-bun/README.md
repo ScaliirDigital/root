@@ -74,9 +74,14 @@ Set `compress: false` to skip this step if you handle compression elsewhere (e.g
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `maxByteSize` | `number` | `52428800` (50 MiB) | Maximum size of the entries kept in memory. The oldest entries are evicted from memory first and stay on disk. |
+| `maxByteSize` | `number` | `52428800` (50 MiB) | Maximum size of the entries kept in memory. The least recently used entries are evicted from memory first and stay on disk within `maxDiskByteSize`. |
+| `maxDiskByteSize` | `number` | `536870912` (512 MiB) | Maximum size of the cache files on disk. The least recently used entries are deleted first. An entry above the limit is served but not stored. |
 | `cacheDir` | `string` | `dist/server/.astro-bun-adapter/cache` | Directory where cache files are stored. |
 | `warmOnInit` | `boolean` | `false` | Load stored entries into memory on server start. Otherwise they are read from disk on first request. |
+
+`maxDiskByteSize` counts the size of the files, which are about 3.6 times as large as the responses in them. The default therefore holds roughly 140 MiB of responses.
+
+Each running server needs its own `cacheDir`, because a server counts only its own files.
 
 ### Example
 
@@ -89,6 +94,7 @@ export default defineConfig({
   adapter: bun({
     cache: {
       maxByteSize: 500 * 1024 * 1024,
+      maxDiskByteSize: 2 * 1024 * 1024 * 1024,
       cacheDir: '/var/cache/astro-bun',
       warmOnInit: true,
     },
@@ -115,7 +121,18 @@ The cache is opt-in and applies only to SSR responses that explicitly opt in via
 2. If a cached response exists and is fresh, it is served immediately (`x-astro-cache: HIT`).
 3. If a cached response exists but is stale (past `s-maxage`, within `stale-while-revalidate`), the stale response is served (`x-astro-cache: STALE`) and a background revalidation is triggered.
 4. If no cached response exists, the route is rendered, stored, and served (`x-astro-cache: MISS`).
-5. Concurrent misses for the same path are coalesced — only one render runs.
+5. Concurrent misses for the same key are coalesced — only one render runs.
+
+### Cache key
+
+Each combination of path and query string is stored separately, so `/blog?page=1` and `/blog?page=2` never share a response.
+
+- The order of different parameters does not matter: `?a=1&b=2` and `?b=2&a=1` share an entry.
+- The order of repeated parameters matters: `?tag=a&tag=b` and `?tag=b&tag=a` are separate entries.
+- Different spellings of a URL are separate entries, for example `?q=a+b` and `?q=a%20b`.
+- Every parameter counts, including tracking parameters such as `utm_source`.
+
+The image endpoint is an exception. Only the parameters that change the image count there.
 
 ### Response header: `x-astro-cache`
 
@@ -151,12 +168,16 @@ import {
   unstable_expirePath,
 } from '@scale.digital/astro-bun/cache';
 
-// Invalidate a single path
+// Invalidate a single path with all its query variants
 await unstable_expirePath('/blog/my-post');
 
-// Invalidate the entire cache
+// Invalidate all pages
 await unstable_expireAll();
 ```
+
+`unstable_expirePath` takes the decoded path without a query, for example `/café`. It covers all query variants of the path, but no paths below it: `/blog` does not cover `/blog/my-post`.
+
+`unstable_expireAll` keeps optimized images. To remove them, expire the path of the image endpoint, which is `/_image` by default.
 
 Both functions are safe to call when the cache is disabled — they become no-ops.
 

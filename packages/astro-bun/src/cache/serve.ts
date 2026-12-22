@@ -1,4 +1,5 @@
 import type { CacheControl, CacheEntry, CacheServer } from '../types.ts';
+import { isKeyOfPath } from './pages.ts';
 import { createCacheStore, defaultDeps, type StoreDeps } from './store.ts';
 
 // ─── Constants ────────────────────────────────────────────────────────────
@@ -27,6 +28,7 @@ export type ServerOptions = {
   /** Responses this rejects are passed through and never stored. */
   isStorable: (response: Response) => boolean;
   maxByteSize: number;
+  maxDiskByteSize: number;
   cacheDir: string;
   buildId: string;
   warmOnInit: boolean;
@@ -181,6 +183,7 @@ export function createCacheServer(
     origin,
     isStorable,
     maxByteSize,
+    maxDiskByteSize,
     cacheDir,
     buildId,
     warmOnInit,
@@ -188,7 +191,7 @@ export function createCacheServer(
   } = options;
 
   const store = createCacheStore(
-    { maxByteSize, cacheDir, buildId, warmOnInit },
+    { maxByteSize, maxDiskByteSize, cacheDir, buildId, warmOnInit },
     deps,
   );
   const revalidationsInFlight = new Set<string>();
@@ -264,17 +267,17 @@ export function createCacheServer(
     return response;
   }) as CacheServer;
 
+  /** Delete all entries whose key matches. */
+  const expireKeys = async (matches: (key: string) => boolean) => {
+    const keys = [...(await store.keys())].filter(matches);
+    await Promise.all(keys.map((key) => store.delete(key)));
+  };
+
   handler.shutdown = () => store.save();
   handler.cache = {
-    expire: (key) => store.delete(key),
-    expireAll: async () => {
-      const deletes: Promise<void>[] = [];
-      for (const key of [...store.keys]) {
-        if (isImageEndpointKey(key, imageEndpointRoute)) continue;
-        deletes.push(store.delete(key));
-      }
-      await Promise.all(deletes);
-    },
+    expire: (pathname) => expireKeys((key) => isKeyOfPath(key, pathname)),
+    expireAll: () =>
+      expireKeys((key) => !isImageEndpointKey(key, imageEndpointRoute)),
   } satisfies CacheControl;
 
   return handler;
