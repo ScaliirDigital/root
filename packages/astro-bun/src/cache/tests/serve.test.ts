@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from 'bun:test';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { __test__, createCacheServer } from '../serve.ts';
 import { BUILD_ID, CACHE_DIR, fakeDeps } from './fakes.ts';
 
@@ -13,8 +13,9 @@ const baseEntry = {
   swr: 30,
 };
 
+/** Create a request for a path or a full URL. */
 function req(path: string) {
-  return new Request(`http://localhost${path}`);
+  return new Request(new URL(path, 'http://localhost').href);
 }
 
 function makeOrigin(
@@ -31,14 +32,14 @@ function makeServer(
   origin: (r: Request) => Promise<Response>,
   deps = fakeDeps(),
   isStorable: (response: Response) => boolean = () => true,
-  maxDiskByteSize = 1024 * 1024,
+  { maxByteSize = 1024 * 1024, maxDiskByteSize = 1024 * 1024 } = {},
 ) {
   return {
     server: createCacheServer(
       {
         origin,
         isStorable,
-        maxByteSize: 1024 * 1024,
+        maxByteSize,
         maxDiskByteSize,
         cacheDir: CACHE_DIR,
         buildId: BUILD_ID,
@@ -58,6 +59,10 @@ async function readStatus(server: Server, key: string) {
   const response = await server(req(key), key);
   await response.text();
   return response.headers.get('x-astro-cache');
+}
+
+function countFileBytes(files: Map<string, string>): number {
+  return [...files.values()].reduce((sum, data) => sum + data.length, 0);
 }
 
 describe('Cache', () => {
@@ -161,6 +166,17 @@ describe('Cache', () => {
       expect(
         __test__.isImageEndpointKey('/_image?href=foo.png', '/_image'),
       ).toBe(true);
+    });
+
+    test('matches the image route of a host', () => {
+      const keys = [
+        'https://site.example/_image',
+        'http://localhost:4321/_image?href=foo.png',
+        'http://localhost/_image?href=foo.png#x-forwarded-proto=https',
+      ];
+      for (const key of keys) {
+        expect(__test__.isImageEndpointKey(key, '/_image'), key).toBe(true);
+      }
     });
 
     test('rejects a different route', () => {
@@ -318,7 +334,9 @@ describe('Cache', () => {
 
     test('serves a page above the disk limit without storing it', async () => {
       const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'large');
-      const { server } = makeServer(origin, fakeDeps(), () => true, 100);
+      const { server } = makeServer(origin, fakeDeps(), () => true, {
+        maxDiskByteSize: 100,
+      });
 
       for (let i = 0; i < 2; i++) {
         const response = await server(req('/page'), '/page');
@@ -332,7 +350,9 @@ describe('Cache', () => {
 
     test('writes no files with a disk limit of zero', async () => {
       const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'page');
-      const { server, deps } = makeServer(origin, fakeDeps(), () => true, 0);
+      const { server, deps } = makeServer(origin, fakeDeps(), () => true, {
+        maxDiskByteSize: 0,
+      });
 
       const response = await server(req('/page'), '/page');
       expect(response.headers.get('x-astro-cache')).toBe('MISS');
@@ -340,6 +360,38 @@ describe('Cache', () => {
       await server.shutdown();
 
       expect(deps.fs.files.size).toBe(0);
+    });
+
+    test('keeps pages of many hosts within the memory and disk limits', async () => {
+      const body = 'page';
+      const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, body);
+      const maxDiskByteSize = 5000;
+      const deps = fakeDeps();
+      const { server } = makeServer(origin, deps, () => true, {
+        maxByteSize: 3 * body.length,
+        maxDiskByteSize,
+      });
+      const keyOf = (host: number) => `https://host-${host}.example/page`;
+
+      for (let host = 1; host <= 50; host++) {
+        expect(await readStatus(server, keyOf(host))).toBe('MISS');
+        await server.shutdown();
+        expect(
+          countFileBytes(deps.fs.files),
+          `host ${host}`,
+        ).toBeLessThanOrEqual(maxDiskByteSize);
+      }
+
+      const read = spyOn(deps.fs, 'read');
+      for (const host of [48, 49, 50]) {
+        expect(await readStatus(server, keyOf(host))).toBe('HIT');
+      }
+      expect(read).not.toHaveBeenCalled();
+
+      expect(await readStatus(server, keyOf(47))).toBe('HIT');
+      expect(read).toHaveBeenCalledTimes(1);
+
+      expect(await readStatus(server, keyOf(1))).toBe('MISS');
     });
   });
 
@@ -609,20 +661,25 @@ describe('Cache', () => {
       const origin = makeOrigin({ 'cache-control': 'max-age=60' }, 'image');
       const limit = 5000;
       const deps = fakeDeps();
-      const { server } = makeServer(origin, deps, () => true, limit);
+      const { server } = makeServer(origin, deps, () => true, {
+        maxDiskByteSize: limit,
+      });
       const keyOf = (width: number) => `/_image?href=a.png&w=${width}`;
 
       for (let width = 1; width <= 50; width++) {
         await readStatus(server, keyOf(width));
         await readStatus(server, keyOf(1));
         await server.shutdown();
-        const files = [...deps.fs.files.values()];
-        const bytes = files.reduce((sum, data) => sum + data.length, 0);
-        expect(bytes, `width ${width}`).toBeLessThanOrEqual(limit);
+        expect(
+          countFileBytes(deps.fs.files),
+          `width ${width}`,
+        ).toBeLessThanOrEqual(limit);
       }
 
       // A new server has nothing in memory, so its hits come from disk.
-      const { server: restarted } = makeServer(origin, deps, () => true, limit);
+      const { server: restarted } = makeServer(origin, deps, () => true, {
+        maxDiskByteSize: limit,
+      });
       expect(await readStatus(restarted, keyOf(1))).toBe('HIT');
       expect(await readStatus(restarted, keyOf(50))).toBe('HIT');
       expect(await readStatus(restarted, keyOf(2))).toBe('MISS');
@@ -673,11 +730,19 @@ describe('Cache', () => {
       ).toBe('HIT');
     });
 
-    test('removes all query variants of a path', async () => {
+    test('removes a path for all hosts and queries', async () => {
       const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'page');
       const { server } = makeServer(origin);
-      const variants = ['/blog', '/blog?page=1', '/%62log?page=2'];
-      const others = ['/blog/post', '/blog%3Fpage=2'];
+      const variants = [
+        'http://localhost/blog',
+        'https://site.example/blog?page=1',
+        'https://site.example:8443/%62log?page=2',
+        'http://localhost/blog#x-forwarded-host=site.example',
+      ];
+      const others = [
+        'https://site.example/blog/post',
+        'https://site.example/blog%3Fpage=2',
+      ];
       for (const key of [...variants, ...others]) await readStatus(server, key);
 
       await server.cache.expire('/blog');

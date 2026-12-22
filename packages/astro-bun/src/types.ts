@@ -16,6 +16,11 @@ export type AdapterOptions = {
   staticCacheControl: string;
   /** Image endpoint route with leading slash (e.g. `"/_image"`). */
   imageEndpointRoute: string;
+  /**
+   * Whether the image endpoint can return another image for another host. If
+   * not, all hosts share the cached images.
+   */
+  imagesDependOnHost: boolean;
   /** Cache configuration. `false` disables caching. */
   cache: false | CacheOptions;
   /** Addresses and CIDR ranges of the proxies whose headers count. */
@@ -56,8 +61,8 @@ export type StaticManifest = Record<string, ManifestEntry>;
 /** Minimal control surface for on-demand cache expiration. */
 export type CacheControl = {
   /**
-   * Delete all query variants of a page. `pathname` is a decoded path without
-   * a query, for example `/café`.
+   * Delete a page for all protocols and hosts, with all query variants.
+   * `pathname` is a decoded path without a query, for example `/café`.
    */
   expire: (pathname: string) => Promise<void>;
   expireAll: () => Promise<void>;

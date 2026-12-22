@@ -1,5 +1,5 @@
 import type { CacheControl, CacheEntry, CacheServer } from '../types.ts';
-import { isKeyOfPath } from './pages.ts';
+import { isKeyOfPath, readKeyPathname } from './pages.ts';
 import { createCacheStore, defaultDeps, type StoreDeps } from './store.ts';
 
 // ─── Constants ────────────────────────────────────────────────────────────
@@ -68,7 +68,7 @@ function extractCacheableEntry(
 // ─── Pure: image endpoint override ────────────────────────────────────────
 
 function isImageEndpointKey(key: string, route: string): boolean {
-  return key === route || key.startsWith(`${route}?`);
+  return readKeyPathname(key) === route;
 }
 
 function overrideImageCacheControl(headers: [string, string][]): void {

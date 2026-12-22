@@ -7,7 +7,7 @@ import { createApp } from 'astro/app/entrypoint';
 import { setGetEnv } from 'astro/env/setup';
 import { registerCache } from './cache';
 import { buildImageCacheKey } from './cache/images.ts';
-import { buildPageCacheKey } from './cache/pages.ts';
+import { buildForwardedKeySuffix, buildPageCacheKey } from './cache/pages.ts';
 import { createCacheServer } from './cache/serve.ts';
 import { resolveCompressed } from './compression/serve.ts';
 import { decodePathname, findAdapterDir, isServableFile } from './paths.ts';
@@ -127,6 +127,27 @@ function isAllowedHost(host: string, protocol: string): boolean {
   );
 }
 
+/**
+ * Without listed proxies, Astro applies forwarded headers from any sender that
+ * `security.allowedDomains` accepts. The request URL does not show them.
+ */
+function appliesForwardedHeaders(): boolean {
+  return !isTrustedProxy && Boolean(app.getAllowedDomains()?.length);
+}
+
+function buildCacheKey(url: URL, headers: Headers): string {
+  const isImage = url.pathname === imageEndpointPath;
+  const imageKey = isImage
+    ? buildImageCacheKey(url.pathname, url.searchParams)
+    : undefined;
+  if (imageKey && !config.imagesDependOnHost) return imageKey;
+
+  const key = imageKey ? `${url.origin}${imageKey}` : buildPageCacheKey(url);
+  return appliesForwardedHeaders()
+    ? `${key}${buildForwardedKeySuffix(headers)}`
+    : key;
+}
+
 let cacheServer: CacheServer | undefined;
 if (config.cache) {
   const buildId = readFileSync(join(adapterDir, 'build-id'), 'utf-8').trim();
@@ -236,10 +257,7 @@ export const server = Bun.serve({
       return response;
     }
 
-    const cacheKey =
-      url.pathname === imageEndpointPath
-        ? buildImageCacheKey(url.pathname, url.searchParams)
-        : buildPageCacheKey(url);
+    const cacheKey = buildCacheKey(url, request.headers);
     return cacheServer(request, cacheKey, clientAddress);
   },
 });

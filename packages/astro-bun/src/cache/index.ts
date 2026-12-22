@@ -14,8 +14,9 @@ function getCache(): CacheControl | undefined {
 }
 
 /**
- * Expire a path with all its query variants. The entries are deleted and will
- * be re-rendered on the next request (lazy revalidation).
+ * Expire a path for all protocols and hosts, with all its query variants. The
+ * entries are deleted and will be re-rendered on the next request (lazy
+ * revalidation).
  *
  * `pathname` is decoded and has no query, for example `/café`. Paths below it
  * stay cached. The path of the image endpoint covers all optimized images.
