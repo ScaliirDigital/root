@@ -24,6 +24,8 @@ type CacheDecision =
 
 export type ServerOptions = {
   origin: (request: Request, clientAddress?: string) => Promise<Response>;
+  /** Responses this rejects are passed through and never stored. */
+  isStorable: (response: Response) => boolean;
   maxByteSize: number;
   cacheDir: string;
   buildId: string;
@@ -121,6 +123,7 @@ type RenderResult = {
 function renderAndCache(
   request: Request,
   origin: ServerOptions['origin'],
+  isStorable: ServerOptions['isStorable'],
   store: ReturnType<typeof createCacheStore>,
   cacheKey: string,
   initialStatus: CacheStatus,
@@ -129,6 +132,11 @@ function renderAndCache(
   clientAddress?: string,
 ): RenderResult {
   const done = origin(request, clientAddress).then((response) => {
+    if (!isStorable(response)) {
+      response.headers.set(CACHE_HEADER, 'BYPASS');
+      return { response, entryPromise: Promise.resolve(undefined) };
+    }
+
     const clone = response.clone();
     const headers: [string, string][] = Array.from(clone.headers.entries());
 
@@ -171,6 +179,7 @@ export function createCacheServer(
 ): CacheServer {
   const {
     origin,
+    isStorable,
     maxByteSize,
     cacheDir,
     buildId,
@@ -205,6 +214,7 @@ export function createCacheServer(
         const result = renderAndCache(
           new Request(request.url, request),
           origin,
+          isStorable,
           store,
           cacheKey,
           'STALE',
@@ -230,6 +240,7 @@ export function createCacheServer(
       const result = renderAndCache(
         request,
         origin,
+        isStorable,
         store,
         cacheKey,
         'MISS',

@@ -30,11 +30,13 @@ function makeOrigin(
 function makeServer(
   origin: (r: Request) => Promise<Response>,
   deps = fakeDeps(),
+  isStorable: (response: Response) => boolean = () => true,
 ) {
   return {
     server: createCacheServer(
       {
         origin,
+        isStorable,
         maxByteSize: 1024 * 1024,
         cacheDir: CACHE_DIR,
         buildId: BUILD_ID,
@@ -266,6 +268,18 @@ describe('Cache', () => {
       const { server } = makeServer(origin);
       await (await server(req('/page'), '/page')).text();
       await (await server(req('/page'), '/page')).text();
+      expect(origin).toHaveBeenCalledTimes(2);
+    });
+
+    test('never stores a response that the server excludes', async () => {
+      const origin = makeOrigin({ 'cache-control': 's-maxage=60' }, 'excluded');
+      const { server } = makeServer(origin, fakeDeps(), () => false);
+
+      for (let i = 0; i < 2; i++) {
+        const response = await server(req('/page'), '/page');
+        expect(response.headers.get('x-astro-cache')).toBe('BYPASS');
+        expect(await response.text()).toBe('excluded');
+      }
       expect(origin).toHaveBeenCalledTimes(2);
     });
 

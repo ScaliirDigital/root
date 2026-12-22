@@ -15,6 +15,7 @@ import {
   gunzipSync,
   gzipSync,
 } from 'node:zlib';
+import { bundleServer, startServer, stopServers } from './fixture.ts';
 
 const ASTRO_BODY = 'Rendered by the Astro stand-in';
 const ROOT_SECRET = '{"name":"root-secret"}';
@@ -63,7 +64,6 @@ let root: string;
 let clientDir: string;
 let development: string;
 let production: string;
-const processes: Bun.Subprocess[] = [];
 
 function manifestHeaders(name: string) {
   return {
@@ -117,64 +117,6 @@ async function writeFixture(): Promise<void> {
   );
 }
 
-async function bundleServer(): Promise<void> {
-  const serverDir = join(root, 'dist', 'server');
-  await Bun.build({
-    entrypoints: [join(import.meta.dir, '..', 'src', 'server.ts')],
-    target: 'bun',
-    outdir: serverDir,
-    naming: 'index.mjs',
-    plugins: [
-      {
-        name: 'astro-stand-in',
-        setup(build) {
-          for (const [name, contents] of Object.entries(ASTRO_MODULES)) {
-            const filter = new RegExp(`^${name}$`);
-            build.onResolve({ filter }, () => ({
-              path: name,
-              namespace: 'astro-stand-in',
-            }));
-            build.onLoad({ filter, namespace: 'astro-stand-in' }, () => ({
-              contents,
-              loader: 'js',
-            }));
-          }
-        },
-      },
-    ],
-  });
-  await writeFile(
-    join(serverDir, 'start.mjs'),
-    "import { server } from './index.mjs';\nprocess.send(server.port);\n",
-  );
-}
-
-/** Start the bundled server and return its origin. */
-async function startServer(nodeEnv: string): Promise<string> {
-  const { promise, resolve, reject } = Promise.withResolvers<number>();
-  const child = Bun.spawn(
-    [process.execPath, join(root, 'dist', 'server', 'start.mjs')],
-    {
-      cwd: root,
-      env: {
-        ...process.env,
-        NODE_ENV: nodeEnv,
-        HOST: '127.0.0.1',
-        PORT: '0',
-      },
-      stdout: 'inherit',
-      stderr: 'inherit',
-      ipc: (port) => resolve(port),
-    },
-  );
-  processes.push(child);
-  // Fail at once if the server dies early. No effect once the port has arrived.
-  child.exited.then(() =>
-    reject(new Error(`The ${nodeEnv} server exited early`)),
-  );
-  return `http://127.0.0.1:${await promise}`;
-}
-
 /**
  * Send a request to the development server. Compression is off unless the test
  * asks for it, and variants arrive as stored.
@@ -210,14 +152,13 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), 'astro-bun-server-'));
   clientDir = join(root, 'dist', 'client');
   await writeFixture();
-  await bundleServer();
-  development = await startServer('development');
-  production = await startServer('production');
+  await bundleServer(root, ASTRO_MODULES);
+  development = await startServer(root, 'development');
+  production = await startServer(root, 'production');
 });
 
 afterAll(async () => {
-  for (const child of processes) child.kill();
-  await Promise.all(processes.map((child) => child.exited));
+  await stopServers();
   await rm(root, { recursive: true, force: true });
 });
 
