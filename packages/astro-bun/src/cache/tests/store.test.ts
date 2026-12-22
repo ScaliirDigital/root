@@ -2,124 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { CacheEntry } from '../types.ts';
-import {
-  __test__,
-  type Clock,
-  createCacheStore,
-  defaultDeps,
-  type FileSystem,
-  type StoreDeps,
-} from './store.ts';
-
-// ═════════════════════════════════════════════════════════════════════════
-// Test helpers
-// ═════════════════════════════════════════════════════════════════════════
-
-type FakeFileSystem = FileSystem & {
-  files: Map<string, string>;
-  failOnce: (op: 'read' | 'write' | 'remove' | 'mkdir', match?: string) => void;
-};
-
-function createFakeFileSystem(): FakeFileSystem {
-  const files = new Map<string, string>();
-  const failures: { op: string; match?: string }[] = [];
-
-  const checkFail = (op: string, path: string) => {
-    const idx = failures.findIndex(
-      (f) => f.op === op && (f.match === undefined || path.includes(f.match)),
-    );
-    if (idx >= 0) {
-      failures.splice(idx, 1);
-      throw new Error(`fake ${op} failure on ${path}`);
-    }
-  };
-
-  return {
-    files,
-    failOnce(op, match) {
-      failures.push({ op, match });
-    },
-    async read(path) {
-      checkFail('read', path);
-      return files.get(path);
-    },
-    async write(path, data) {
-      checkFail('write', path);
-      files.set(path, data);
-    },
-    async remove(path) {
-      checkFail('remove', path);
-      files.delete(path);
-    },
-    async exists(path) {
-      return files.has(path);
-    },
-    async mkdir(path) {
-      checkFail('mkdir', path);
-    },
-    async removeDir(path) {
-      const prefix = path.endsWith('/') ? path : `${path}/`;
-      for (const f of [...files.keys()]) {
-        if (f === path || f.startsWith(prefix)) files.delete(f);
-      }
-    },
-  };
-}
-
-type FakeClock = Clock & {
-  advance: (ms: number) => void;
-  pendingTimers: () => number;
-};
-
-type FakeTimer = { dueAt: number; fn: () => void; cleared: boolean };
-
-function createFakeClock(initialNow = 1_000_000): FakeClock {
-  let now = initialNow;
-  const timers: FakeTimer[] = [];
-
-  return {
-    now: () => now,
-    setTimeout(fn, ms) {
-      const timer: FakeTimer = { dueAt: now + ms, fn, cleared: false };
-      timers.push(timer);
-      return {
-        clear() {
-          timer.cleared = true;
-        },
-      };
-    },
-    advance(ms) {
-      const target = now + ms;
-      while (true) {
-        const due = timers
-          .filter((t) => !t.cleared && t.dueAt <= target)
-          .sort((a, b) => a.dueAt - b.dueAt)[0];
-        if (!due) break;
-        now = due.dueAt;
-        due.cleared = true;
-        due.fn();
-      }
-      now = target;
-    },
-    pendingTimers() {
-      return timers.filter((t) => !t.cleared).length;
-    },
-  };
-}
-
-type FakeDeps = StoreDeps & { fs: FakeFileSystem; clock: FakeClock };
-
-function fakeDeps(initialNow?: number): FakeDeps {
-  return {
-    fs: createFakeFileSystem(),
-    clock: createFakeClock(initialNow),
-    hash: (k) => `h_${k}`,
-  };
-}
-
-const BUILD_ID = 'b1';
-const CACHE_DIR = '/cache';
+import type { CacheEntry } from '../../types.ts';
+import { __test__, createCacheStore, defaultDeps } from '../store.ts';
+import { BUILD_ID, CACHE_DIR, fakeDeps } from './fakes.ts';
 
 function entry(size: number, overrides: Partial<CacheEntry> = {}): CacheEntry {
   return {
@@ -141,14 +26,14 @@ function tmpDir() {
 }
 
 describe('Cache', () => {
-  describe('List Operations', () => {
-    test('createListSentinel — self-referential', () => {
+  describe('order entries', () => {
+    test('starts with an empty list', () => {
       const s = __test__.createListSentinel();
       expect(s.older).toBe(s);
       expect(s.newer).toBe(s);
     });
 
-    test('listInsertFront / listDetach / listMoveToFront', () => {
+    test('inserts, moves and removes entries', () => {
       const head = __test__.createListSentinel();
       const tail = __test__.createListSentinel();
       head.newer = tail;
@@ -180,8 +65,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('Serialization', () => {
-    test('encodeEntry / decodeEntry roundtrip', () => {
+  describe('encode entry', () => {
+    test('restores the same entry after decoding', () => {
       const original: CacheEntry = {
         body: new Uint8Array([1, 2, 3, 255]),
         headers: [['x-test', 'value']],
@@ -200,8 +85,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('Store > Basic Operations', () => {
-    test('get/set/get round-trip', async () => {
+  describe('store entry', () => {
+    test('returns a stored entry', async () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
@@ -217,7 +102,62 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('get on missing key returns undefined', async () => {
+    test('lists the stored keys', async () => {
+      const store = createCacheStore(
+        {
+          maxByteSize: 1024,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        fakeDeps(),
+      );
+      await store.set('a', entry(50));
+      await store.set('b', entry(50));
+      expect(store.keys.has('a')).toBe(true);
+      expect(store.keys.has('b')).toBe(true);
+      expect(store.keys.size).toBe(2);
+      await store.destroy();
+    });
+
+    test('rejects an entry larger than the memory budget', async () => {
+      const store = createCacheStore(
+        {
+          maxByteSize: 100,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        fakeDeps(),
+      );
+      await store.set('huge', entry(200));
+      expect(await store.get('huge')).toBeUndefined();
+      expect(store.keys.has('huge')).toBe(false);
+      await store.destroy();
+    });
+
+    test('counts only the new size of a replaced entry', async () => {
+      const store = createCacheStore(
+        {
+          maxByteSize: 200,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        fakeDeps(),
+      );
+      await store.set('a', entry(100));
+      await store.set('a', entry(150)); // overwrite
+      await store.set('b', entry(50));
+      // Total = 150 + 50 = 200, both fit
+      expect(await store.get('a')).toBeDefined();
+      expect(await store.get('b')).toBeDefined();
+      await store.destroy();
+    });
+  });
+
+  describe('read entry', () => {
+    test('returns nothing for a missing key', async () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
@@ -230,8 +170,10 @@ describe('Cache', () => {
       expect(await store.get('missing')).toBeUndefined();
       await store.destroy();
     });
+  });
 
-    test('delete removes from memory and disk', async () => {
+  describe('delete entry', () => {
+    test('removes the entry from memory and disk', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -254,7 +196,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('delete on missing key is a no-op', async () => {
+    test('ignores a missing key', async () => {
       const store = createCacheStore(
         {
           maxByteSize: 1024,
@@ -267,63 +209,10 @@ describe('Cache', () => {
       await store.delete('never-set');
       await store.destroy();
     });
-
-    test('keys getter exposes persisted keys', async () => {
-      const store = createCacheStore(
-        {
-          maxByteSize: 1024,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        fakeDeps(),
-      );
-      await store.set('a', entry(50));
-      await store.set('b', entry(50));
-      expect(store.keys.has('a')).toBe(true);
-      expect(store.keys.has('b')).toBe(true);
-      expect(store.keys.size).toBe(2);
-      await store.destroy();
-    });
-
-    test('set with size > maxByteSize is rejected silently', async () => {
-      const store = createCacheStore(
-        {
-          maxByteSize: 100,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        fakeDeps(),
-      );
-      await store.set('huge', entry(200));
-      expect(await store.get('huge')).toBeUndefined();
-      expect(store.keys.has('huge')).toBe(false);
-      await store.destroy();
-    });
-
-    test('set updates existing entry size correctly', async () => {
-      const store = createCacheStore(
-        {
-          maxByteSize: 200,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        fakeDeps(),
-      );
-      await store.set('a', entry(100));
-      await store.set('a', entry(150)); // overwrite
-      await store.set('b', entry(50));
-      // Total = 150 + 50 = 200, both fit
-      expect(await store.get('a')).toBeDefined();
-      expect(await store.get('b')).toBeDefined();
-      await store.destroy();
-    });
   });
 
-  describe('Store > LRU Eviction', () => {
-    test('evicts oldest when over budget, keeps on disk', async () => {
+  describe('evict entries', () => {
+    test('keeps an evicted entry on disk', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -348,7 +237,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('get promotes to MRU position', async () => {
+    test('keeps a recently read entry in memory', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -380,8 +269,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('Store > Persistence', () => {
-    test('save flushes pending writes and writes index', async () => {
+  describe('save index', () => {
+    test('lists every stored entry', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -405,7 +294,77 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('reload from existing index — keys appear in store.keys', async () => {
+    test('writes the index after a delay', async () => {
+      const deps = fakeDeps();
+      const store = createCacheStore(
+        {
+          maxByteSize: 1024,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        deps,
+      );
+      await store.set('a', entry(50));
+      // The disk write is fire-and-forget; flush microtasks so its `.then`
+      // chain (which schedules the index timer) actually runs.
+      await new Promise((r) => setImmediate(r));
+      expect(deps.clock.pendingTimers()).toBeGreaterThan(0);
+
+      deps.clock.advance(1000);
+      // Yield so the index write promise (kicked off by the timer) resolves.
+      await new Promise((r) => setImmediate(r));
+
+      expect(deps.fs.files.has(`${CACHE_DIR}/${BUILD_ID}/index.json`)).toBe(
+        true,
+      );
+      await store.destroy();
+    });
+
+    test('writes at once and cancels the delayed write', async () => {
+      const deps = fakeDeps();
+      const store = createCacheStore(
+        {
+          maxByteSize: 1024,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        deps,
+      );
+      await store.set('a', entry(50));
+      await store.save();
+      expect(deps.clock.pendingTimers()).toBe(0);
+      expect(deps.fs.files.has(`${CACHE_DIR}/${BUILD_ID}/index.json`)).toBe(
+        true,
+      );
+      await store.destroy();
+    });
+
+    test('combines several changes into one write', async () => {
+      const deps = fakeDeps();
+      const store = createCacheStore(
+        {
+          maxByteSize: 1024,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        deps,
+      );
+      await store.set('a', entry(50));
+      await store.set('b', entry(50));
+      await store.set('c', entry(50));
+      // Flush microtasks so all three pending writes have scheduled their timers.
+      await new Promise((r) => setImmediate(r));
+      // Only one pending timer, not three
+      expect(deps.clock.pendingTimers()).toBe(1);
+      await store.destroy();
+    });
+  });
+
+  describe('reload entries', () => {
+    test('restores keys and entries from the index', async () => {
       const deps = fakeDeps();
       // First lifecycle
       const store1 = createCacheStore(
@@ -442,7 +401,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('reload with missing index — starts fresh', async () => {
+    test('starts empty without an index', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -458,7 +417,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('reload with corrupted index — starts fresh', async () => {
+    test('starts empty with a corrupted index', async () => {
       const deps = fakeDeps();
       deps.fs.files.set(
         `${CACHE_DIR}/${BUILD_ID}/index.json`,
@@ -479,7 +438,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('reload with corrupted entry file — get returns undefined and untracks', async () => {
+    test('returns nothing for a corrupted entry file', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -510,7 +469,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('reload with missing entry file — get returns undefined', async () => {
+    test('returns nothing for a missing entry file', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -540,8 +499,10 @@ describe('Cache', () => {
       expect(await store2.get('a')).toBeUndefined();
       await store2.destroy();
     });
+  });
 
-    test('warmOnInit=true — preloads into memory', async () => {
+  describe('warm up', () => {
+    test('loads entries into memory', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -583,7 +544,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('warmOnInit respects budget — stops when over budget', async () => {
+    test('keeps tracking entries beyond the memory budget', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -615,10 +576,49 @@ describe('Cache', () => {
       expect(store2.keys.size).toBe(20);
       await store2.destroy();
     });
+
+    test('answers concurrent requests while entries load', async () => {
+      const deps = fakeDeps();
+      const store1 = createCacheStore(
+        {
+          maxByteSize: 4096,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: false,
+        },
+        deps,
+      );
+      // More than one batch (BATCH_SIZE = 8)
+      for (let i = 0; i < 16; i++) await store1.set(`k${i}`, entry(10));
+      await store1.save();
+      await store1.destroy();
+
+      const store2 = createCacheStore(
+        {
+          maxByteSize: 4096,
+          cacheDir: CACHE_DIR,
+          buildId: BUILD_ID,
+          warmOnInit: true,
+        },
+        deps,
+      );
+
+      // While warm is running, fire concurrent gets
+      const gets: Promise<unknown>[] = [];
+      for (let i = 0; i < 16; i++) gets.push(store2.get(`k${i}`));
+
+      const results = await Promise.all(gets);
+      for (const r of results) expect(r).toBeDefined();
+
+      // Let warm complete
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+      await store2.destroy();
+    });
   });
 
-  describe('Store > Vacuum Old Builds', () => {
-    test('removes old build dirs, preserves current', async () => {
+  describe('remove old builds', () => {
+    test('deletes old builds when a new build starts', async () => {
       const deps = fakeDeps();
 
       const store1 = createCacheStore(
@@ -652,7 +652,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('preserves current build on subsequent open', async () => {
+    test('keeps the entries of the current build', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -681,7 +681,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('corrupted manifest — fresh start', async () => {
+    test('accepts a corrupted build list', async () => {
       const deps = fakeDeps();
       deps.fs.files.set(`${CACHE_DIR}/manifest.json`, 'broken');
 
@@ -699,7 +699,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('manifest with no buildIds — works fine', async () => {
+    test('accepts an empty build list', async () => {
       const deps = fakeDeps();
       deps.fs.files.set(
         `${CACHE_DIR}/manifest.json`,
@@ -720,78 +720,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('Store > Index Debouncing', () => {
-    test('debounced index write — fires after 1s via clock advance', async () => {
-      const deps = fakeDeps();
-      const store = createCacheStore(
-        {
-          maxByteSize: 1024,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        deps,
-      );
-      await store.set('a', entry(50));
-      // The disk write is fire-and-forget; flush microtasks so its `.then`
-      // chain (which schedules the index timer) actually runs.
-      await new Promise((r) => setImmediate(r));
-      expect(deps.clock.pendingTimers()).toBeGreaterThan(0);
-
-      deps.clock.advance(1000);
-      // Yield so the index write promise (kicked off by the timer) resolves.
-      await new Promise((r) => setImmediate(r));
-
-      expect(deps.fs.files.has(`${CACHE_DIR}/${BUILD_ID}/index.json`)).toBe(
-        true,
-      );
-      await store.destroy();
-    });
-
-    test('save clears pending timer and writes index immediately', async () => {
-      const deps = fakeDeps();
-      const store = createCacheStore(
-        {
-          maxByteSize: 1024,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        deps,
-      );
-      await store.set('a', entry(50));
-      await store.save();
-      expect(deps.clock.pendingTimers()).toBe(0);
-      expect(deps.fs.files.has(`${CACHE_DIR}/${BUILD_ID}/index.json`)).toBe(
-        true,
-      );
-      await store.destroy();
-    });
-
-    test('multiple sets coalesce into single index write', async () => {
-      const deps = fakeDeps();
-      const store = createCacheStore(
-        {
-          maxByteSize: 1024,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        deps,
-      );
-      await store.set('a', entry(50));
-      await store.set('b', entry(50));
-      await store.set('c', entry(50));
-      // Flush microtasks so all three pending writes have scheduled their timers.
-      await new Promise((r) => setImmediate(r));
-      // Only one pending timer, not three
-      expect(deps.clock.pendingTimers()).toBe(1);
-      await store.destroy();
-    });
-  });
-
-  describe('Store > Error Paths', () => {
-    test('write failure during set is swallowed', async () => {
+  describe('handle disk failure', () => {
+    test('keeps the entry in memory when writing fails', async () => {
       const deps = fakeDeps();
       deps.fs.failOnce('write', 'h_a.json');
 
@@ -811,7 +741,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('remove failure during delete is swallowed', async () => {
+    test('ignores a failed removal', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -828,7 +758,7 @@ describe('Cache', () => {
       await store.destroy();
     });
 
-    test('destroy swallows index write failure', async () => {
+    test('ignores a failed index write on close', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -846,7 +776,7 @@ describe('Cache', () => {
       await store.destroy(); // should not throw
     });
 
-    test('scheduled index write failure is swallowed', async () => {
+    test('ignores a failed delayed index write', async () => {
       const deps = fakeDeps();
       const store = createCacheStore(
         {
@@ -874,8 +804,8 @@ describe('Cache', () => {
     });
   });
 
-  describe('Store > Concurrency', () => {
-    test('concurrent gets for same disk-only key share one read', async () => {
+  describe('load entry', () => {
+    test('reads the disk once for concurrent requests', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -924,7 +854,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('get during in-flight load — joins existing promise', async () => {
+    test('joins a load that is already running', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -958,7 +888,7 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('set during in-flight load promotes existing memory entry', async () => {
+    test('returns an entry when a write arrives during the load', async () => {
       const deps = fakeDeps();
       const store1 = createCacheStore(
         {
@@ -993,49 +923,10 @@ describe('Cache', () => {
       expect(result).toBeDefined();
       await store2.destroy();
     });
-
-    test('warmOnInit shares pendingLoad with concurrent get', async () => {
-      const deps = fakeDeps();
-      const store1 = createCacheStore(
-        {
-          maxByteSize: 4096,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: false,
-        },
-        deps,
-      );
-      // More than one batch (BATCH_SIZE = 8)
-      for (let i = 0; i < 16; i++) await store1.set(`k${i}`, entry(10));
-      await store1.save();
-      await store1.destroy();
-
-      const store2 = createCacheStore(
-        {
-          maxByteSize: 4096,
-          cacheDir: CACHE_DIR,
-          buildId: BUILD_ID,
-          warmOnInit: true,
-        },
-        deps,
-      );
-
-      // While warm is running, fire concurrent gets
-      const gets: Promise<unknown>[] = [];
-      for (let i = 0; i < 16; i++) gets.push(store2.get(`k${i}`));
-
-      const results = await Promise.all(gets);
-      for (const r of results) expect(r).toBeDefined();
-
-      // Let warm complete
-      await new Promise((r) => setImmediate(r));
-      await new Promise((r) => setImmediate(r));
-      await store2.destroy();
-    });
   });
 
-  describe('Default Dependencies', () => {
-    test('end-to-end with real filesystem', async () => {
+  describe('use real disk', () => {
+    test('restores an entry after a restart', async () => {
       const dir = tmpDir();
       const store = createCacheStore({
         maxByteSize: 1024,
@@ -1078,33 +969,14 @@ describe('Cache', () => {
       await store2.destroy();
     });
 
-    test('clock returns Date.now()', () => {
-      const deps = defaultDeps();
-      const before = Date.now();
-      const now = deps.clock.now();
-      const after = Date.now();
-      expect(now).toBeGreaterThanOrEqual(before);
-      expect(now).toBeLessThanOrEqual(after);
-    });
-
-    test('hash is deterministic sha256', () => {
-      const deps = defaultDeps();
-      const a = deps.hash('hello');
-      const b = deps.hash('hello');
-      const c = deps.hash('world');
-      expect(a).toBe(b);
-      expect(a).not.toBe(c);
-      expect(a).toMatch(/^[0-9a-f]{64}$/);
-    });
-
-    test('fs.read returns undefined for missing file', async () => {
+    test('returns nothing for a missing file', async () => {
       const deps = defaultDeps();
       expect(
         await deps.fs.read(`/tmp/nonexistent-${Math.random()}`),
       ).toBeUndefined();
     });
 
-    test('fs round-trip', async () => {
+    test('writes, reads and removes a file', async () => {
       const deps = defaultDeps();
       const dir = tmpDir();
       mkdirSync(dir, { recursive: true });
@@ -1117,7 +989,7 @@ describe('Cache', () => {
       expect(await deps.fs.exists(path)).toBe(false);
     });
 
-    test('fs.mkdir creates nested directories', async () => {
+    test('creates nested directories', async () => {
       const deps = defaultDeps();
       const dir = tmpDir();
       const nested = join(dir, 'a', 'b', 'c');
@@ -1128,7 +1000,7 @@ describe('Cache', () => {
       expect(await deps.fs.read(path)).toBe('ok');
     });
 
-    test('fs.removeDir removes recursively', async () => {
+    test('removes a directory with its files', async () => {
       const deps = defaultDeps();
       const dir = tmpDir();
       const sub = join(dir, 'sub');
@@ -1140,8 +1012,33 @@ describe('Cache', () => {
       expect(await deps.fs.exists(join(sub, 'a.txt'))).toBe(false);
       expect(await deps.fs.exists(sub)).toBe(false);
     });
+  });
 
-    test('clock.setTimeout fires and is clearable', async () => {
+  describe('read clock', () => {
+    test('returns the current time', () => {
+      const deps = defaultDeps();
+      const before = Date.now();
+      const now = deps.clock.now();
+      const after = Date.now();
+      expect(now).toBeGreaterThanOrEqual(before);
+      expect(now).toBeLessThanOrEqual(after);
+    });
+  });
+
+  describe('hash key', () => {
+    test('returns the same SHA 256 digest for the same key', () => {
+      const deps = defaultDeps();
+      const a = deps.hash('hello');
+      const b = deps.hash('hello');
+      const c = deps.hash('world');
+      expect(a).toBe(b);
+      expect(a).not.toBe(c);
+      expect(a).toMatch(/^[0-9a-f]{64}$/);
+    });
+  });
+
+  describe('schedule timer', () => {
+    test('fires when due unless it is cleared', async () => {
       const deps = defaultDeps();
       let fired = false;
       const handle = deps.clock.setTimeout(() => {

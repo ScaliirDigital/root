@@ -120,7 +120,7 @@ async function writeFixture(): Promise<void> {
 async function bundleServer(): Promise<void> {
   const serverDir = join(root, 'dist', 'server');
   await Bun.build({
-    entrypoints: [join(import.meta.dir, 'server.ts')],
+    entrypoints: [join(import.meta.dir, '..', 'src', 'server.ts')],
     target: 'bun',
     outdir: serverDir,
     naming: 'index.mjs',
@@ -222,228 +222,192 @@ afterAll(async () => {
 });
 
 describe('Server', () => {
-  describe('traversal path', () => {
-    describe('request', () => {
-      test('passes to Astro instead of leaving the client directory', async () => {
-        const paths = [
-          '/..%2f..%2fpackage.json',
-          '/%2e%2e%2f%2e%2e%2fpackage.json',
-          '/..%2F..%2Fpackage.json',
-          '/a%2f..%2f..%2f..%2fpackage.json',
-          `/..%2f..%2f..%2f${basename(root)}%2fpackage.json`,
-        ];
+  describe('request static file', () => {
+    test('passes a traversal path to Astro', async () => {
+      const paths = [
+        '/..%2f..%2fpackage.json',
+        '/%2e%2e%2f%2e%2e%2fpackage.json',
+        '/..%2F..%2Fpackage.json',
+        '/a%2f..%2f..%2f..%2fpackage.json',
+        `/..%2f..%2f..%2f${basename(root)}%2fpackage.json`,
+      ];
 
-        for (const path of paths) {
-          await expectFileExists(path);
-          await expectAstroResponse(await request(path), path);
-
-          const head = await request(path, 'HEAD');
-          expect(head.status, path).toBe(404);
-          expect(head.headers.get('x-astro-cache'), path).toBe('BYPASS');
-        }
-      });
-    });
-  });
-
-  describe('sibling directory', () => {
-    describe('request', () => {
-      test('is not reachable through the shared name prefix', async () => {
-        const path = '/..%2fclient-foo%2fsecret.txt';
-
+      for (const path of paths) {
         await expectFileExists(path);
         await expectAstroResponse(await request(path), path);
-      });
-    });
-  });
 
-  describe('outside link', () => {
-    describe('request', () => {
-      test('is handled like a missing file', async () => {
-        const paths = [
-          '/outside-link.txt',
-          '/outside-directory/secret.txt',
-          `/${LISTED_LINK}`,
-        ];
-
-        for (const path of paths) {
-          await expectFileExists(path);
-          await expectAstroResponse(await request(path), path);
-        }
-      });
-    });
-  });
-
-  describe('outside variant', () => {
-    describe('request', () => {
-      test('falls back to the original', async () => {
-        const originals = [
-          ['/listed-variant.txt', MANIFEST_ASSETS['listed-variant.txt']],
-          ['/unlisted-variant.txt', UNLISTED_ASSETS['unlisted-variant.txt']],
-        ] as const;
-
-        for (const [path, content] of originals) {
-          await expectFileExists(`${path}.br`);
-
-          const response = await request(path, 'GET', {
-            'Accept-Encoding': 'br',
-          });
-
-          expect(response.status, path).toBe(200);
-          expect(response.headers.get('Content-Encoding'), path).toBeNull();
-          expect(await response.text(), path).toBe(content);
-        }
-      });
-    });
-  });
-
-  describe('inside link', () => {
-    describe('request', () => {
-      test('is served', async () => {
-        const response = await request('/inside-link.txt');
-
-        expect(response.status).toBe(200);
-        expect(await response.text()).toBe(
-          UNLISTED_ASSETS['unlisted asset.txt'],
-        );
-      });
-    });
-  });
-
-  describe('malformed path', () => {
-    describe('request', () => {
-      test('returns 400 without details', async () => {
-        for (const origin of [development, production]) {
-          for (const path of ['/%E0%A4%A', '/a%00b']) {
-            for (const method of ['GET', 'POST']) {
-              const response = await fetch(`${origin}${path}`, {
-                method,
-                headers: { 'Accept-Encoding': 'identity' },
-              });
-
-              expect(response.status, `${method} ${path}`).toBe(400);
-              expect(await response.text(), `${method} ${path}`).toBe(
-                'Bad Request',
-              );
-            }
-          }
-        }
-      });
-    });
-  });
-
-  describe('manifest asset', () => {
-    describe('request', () => {
-      test('keeps status and headers', async () => {
-        const names = ['listed asset.txt', 'listed-größe.txt'] as const;
-
-        for (const name of names) {
-          for (const method of ['GET', 'HEAD']) {
-            const response = await request(
-              `/${encodeURIComponent(name)}`,
-              method,
-            );
-            const expected = {
-              ...manifestHeaders(name),
-              Vary: 'Accept-Encoding',
-              'x-astro-cache': 'STATIC',
-            };
-
-            expect(response.status, `${method} ${name}`).toBe(200);
-            for (const [header, value] of Object.entries(expected)) {
-              expect(response.headers.get(header), `${method} ${name}`).toBe(
-                value,
-              );
-            }
-            expect(await response.text(), `${method} ${name}`).toBe(
-              method === 'GET' ? MANIFEST_ASSETS[name] : '',
-            );
-          }
-        }
-      });
+        const head = await request(path, 'HEAD');
+        expect(head.status, path).toBe(404);
+        expect(head.headers.get('x-astro-cache'), path).toBe('BYPASS');
+      }
     });
 
-    describe('revalidate', () => {
-      test('returns 304', async () => {
-        const name = 'listed asset.txt';
-        const response = await request(`/${encodeURIComponent(name)}`, 'GET', {
-          'If-None-Match': manifestHeaders(name).ETag,
-        });
+    test('keeps a sibling directory with the same name prefix out of reach', async () => {
+      const path = '/..%2fclient-foo%2fsecret.txt';
 
-        expect(response.status).toBe(304);
-      });
+      await expectFileExists(path);
+      await expectAstroResponse(await request(path), path);
     });
 
-    describe('request compressed', () => {
-      test('serves the variant', async () => {
-        const name = 'listed asset.txt';
-        const decompressors = {
-          br: brotliDecompressSync,
-          gzip: gunzipSync,
-        };
+    test('treats a link to an outside file as missing', async () => {
+      const paths = [
+        '/outside-link.txt',
+        '/outside-directory/secret.txt',
+        `/${LISTED_LINK}`,
+      ];
 
-        for (const [encoding, decompress] of Object.entries(decompressors)) {
-          const response = await request(
-            `/${encodeURIComponent(name)}`,
-            'GET',
-            { 'Accept-Encoding': encoding },
-          );
-
-          expect(response.status, encoding).toBe(200);
-          expect(response.headers.get('Content-Encoding')).toBe(encoding);
-          expect(decompress(await response.arrayBuffer()).toString()).toBe(
-            MANIFEST_ASSETS[name],
-          );
-        }
-      });
+      for (const path of paths) {
+        await expectFileExists(path);
+        await expectAstroResponse(await request(path), path);
+      }
     });
-  });
 
-  describe('deleted manifest asset', () => {
-    describe('request', () => {
-      test('passes to Astro', async () => {
-        const path = `/${DELETED_ASSET}`;
+    test('falls back to the original when a variant links outside', async () => {
+      const originals = [
+        ['/listed-variant.txt', MANIFEST_ASSETS['listed-variant.txt']],
+        ['/unlisted-variant.txt', UNLISTED_ASSETS['unlisted-variant.txt']],
+      ] as const;
+
+      for (const [path, content] of originals) {
         await expectFileExists(`${path}.br`);
 
-        const plain = await request(path, 'GET', { 'Accept-Encoding': 'br' });
-        await expectAstroResponse(plain, 'plain');
-
-        const revalidation = await request(path, 'GET', {
+        const response = await request(path, 'GET', {
           'Accept-Encoding': 'br',
-          'If-None-Match': manifestHeaders(DELETED_ASSET).ETag,
         });
-        await expectAstroResponse(revalidation, 'revalidation');
+
+        expect(response.status, path).toBe(200);
+        expect(response.headers.get('Content-Encoding'), path).toBeNull();
+        expect(await response.text(), path).toBe(content);
+      }
+    });
+
+    test('serves a link that stays inside the client directory', async () => {
+      const response = await request('/inside-link.txt');
+
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(UNLISTED_ASSETS['unlisted asset.txt']);
+    });
+
+    test('keeps the status and headers of a listed file', async () => {
+      const names = ['listed asset.txt', 'listed-größe.txt'] as const;
+
+      for (const name of names) {
+        for (const method of ['GET', 'HEAD']) {
+          const response = await request(
+            `/${encodeURIComponent(name)}`,
+            method,
+          );
+          const expected = {
+            ...manifestHeaders(name),
+            Vary: 'Accept-Encoding',
+            'x-astro-cache': 'STATIC',
+          };
+
+          expect(response.status, `${method} ${name}`).toBe(200);
+          for (const [header, value] of Object.entries(expected)) {
+            expect(response.headers.get(header), `${method} ${name}`).toBe(
+              value,
+            );
+          }
+          expect(await response.text(), `${method} ${name}`).toBe(
+            method === 'GET' ? MANIFEST_ASSETS[name] : '',
+          );
+        }
+      }
+    });
+
+    test('passes a deleted file to Astro', async () => {
+      const path = `/${DELETED_ASSET}`;
+      await expectFileExists(`${path}.br`);
+
+      const plain = await request(path, 'GET', { 'Accept-Encoding': 'br' });
+      await expectAstroResponse(plain, 'plain');
+
+      const revalidation = await request(path, 'GET', {
+        'Accept-Encoding': 'br',
+        'If-None-Match': manifestHeaders(DELETED_ASSET).ETag,
       });
+      await expectAstroResponse(revalidation, 'revalidation');
+    });
+
+    test('serves a file missing from the manifest', async () => {
+      const names = ['unlisted asset.txt', 'unlisted-größe.txt'] as const;
+
+      for (const name of names) {
+        const path = `/${encodeURIComponent(name)}`;
+
+        const response = await request(path);
+        expect(response.status, name).toBe(200);
+        expect(await response.text(), name).toBe(UNLISTED_ASSETS[name]);
+
+        const head = await request(path, 'HEAD');
+        expect(head.status, name).toBe(200);
+      }
+
+      const compressed = await request(
+        `/${encodeURIComponent('unlisted asset.txt')}`,
+        'GET',
+        { 'Accept-Encoding': 'br' },
+      );
+      expect(compressed.status).toBe(200);
+      expect(compressed.headers.get('Content-Encoding')).toBe('br');
+      expect(compressed.headers.get('Vary')).toBe('Accept-Encoding');
+      expect(
+        brotliDecompressSync(await compressed.arrayBuffer()).toString(),
+      ).toBe(UNLISTED_ASSETS['unlisted asset.txt']);
     });
   });
 
-  describe('unlisted asset', () => {
-    describe('request', () => {
-      test('is served', async () => {
-        const names = ['unlisted asset.txt', 'unlisted-größe.txt'] as const;
+  describe('request malformed path', () => {
+    test('returns status 400 without details', async () => {
+      for (const origin of [development, production]) {
+        for (const path of ['/%E0%A4%A', '/a%00b']) {
+          for (const method of ['GET', 'POST']) {
+            const response = await fetch(`${origin}${path}`, {
+              method,
+              headers: { 'Accept-Encoding': 'identity' },
+            });
 
-        for (const name of names) {
-          const path = `/${encodeURIComponent(name)}`;
-
-          const response = await request(path);
-          expect(response.status, name).toBe(200);
-          expect(await response.text(), name).toBe(UNLISTED_ASSETS[name]);
-
-          const head = await request(path, 'HEAD');
-          expect(head.status, name).toBe(200);
+            expect(response.status, `${method} ${path}`).toBe(400);
+            expect(await response.text(), `${method} ${path}`).toBe(
+              'Bad Request',
+            );
+          }
         }
+      }
+    });
+  });
 
-        const compressed = await request(
-          `/${encodeURIComponent('unlisted asset.txt')}`,
-          'GET',
-          { 'Accept-Encoding': 'br' },
-        );
-        expect(compressed.status).toBe(200);
-        expect(compressed.headers.get('Content-Encoding')).toBe('br');
-        expect(compressed.headers.get('Vary')).toBe('Accept-Encoding');
-        expect(
-          brotliDecompressSync(await compressed.arrayBuffer()).toString(),
-        ).toBe(UNLISTED_ASSETS['unlisted asset.txt']);
+  describe('revalidate static file', () => {
+    test('returns status 304 for a matching tag', async () => {
+      const name = 'listed asset.txt';
+      const response = await request(`/${encodeURIComponent(name)}`, 'GET', {
+        'If-None-Match': manifestHeaders(name).ETag,
       });
+
+      expect(response.status).toBe(304);
+    });
+  });
+
+  describe('request compressed file', () => {
+    test('serves the variant of a listed file', async () => {
+      const name = 'listed asset.txt';
+      const decompressors = {
+        br: brotliDecompressSync,
+        gzip: gunzipSync,
+      };
+
+      for (const [encoding, decompress] of Object.entries(decompressors)) {
+        const response = await request(`/${encodeURIComponent(name)}`, 'GET', {
+          'Accept-Encoding': encoding,
+        });
+
+        expect(response.status, encoding).toBe(200);
+        expect(response.headers.get('Content-Encoding')).toBe(encoding);
+        expect(decompress(await response.arrayBuffer()).toString()).toBe(
+          MANIFEST_ASSETS[name],
+        );
+      }
     });
   });
 });
