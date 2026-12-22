@@ -317,7 +317,7 @@ describe('Adapter', () => {
     test('writes nothing without a completed setup', async () => {
       const messages = await finishBuild(bun());
 
-      expect(await readdir(root, { recursive: true })).toEqual([
+      expect((await readdir(root, { recursive: true })).sort()).toEqual([
         'dist',
         join('dist', 'client'),
       ]);
