@@ -90,12 +90,28 @@ in {
 
   web = shell {
     packages = devPackages ++ webPackages;
-    passthru.probes = [
-      "node --version"
-      "bun --version"
-      "deno --version"
-      "biome --version"
-    ];
+
+    passthru = {
+      probes = [
+        "node --version"
+        "bun --version"
+        "deno --version"
+        "biome --version"
+      ];
+
+      workdirs = ["packages/astro-bun"];
+      hosts = ["registry.npmjs.org"];
+
+      prefetch = [
+        "bun install --frozen-lockfile"
+      ];
+
+      verify = {
+        fix = "biome check --write";
+        lint = "biome check";
+        test = "bun test";
+      };
+    };
   };
 
   actions = shell {
