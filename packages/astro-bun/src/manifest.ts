@@ -108,20 +108,25 @@ export async function generateStaticManifest(
 
       const pathname = `/${relative(clientDir, filePath)}`;
       const contentType = getMimeType(filePath);
-      const headers: Record<string, string> = {
+      // `Headers` ignores case, so route headers replace the defaults.
+      const headers = new Headers({
         'Cache-Control': getCacheControl(
           pathname,
           assetsPrefix,
           staticCacheControl,
         ),
-        ...routeHeaders?.[filePathToRoute(pathname)],
-        ETag: `"${hash}"`,
-        'Content-Length': String(content.byteLength),
-      };
-      if (contentType) headers['Content-Type'] = contentType;
+      });
+      const route = routeHeaders?.[filePathToRoute(pathname)] ?? {};
+      for (const [name, value] of Object.entries(route)) {
+        headers.set(name, value);
+      }
+      headers.set('Content-Length', String(content.byteLength));
+      if (contentType) headers.set('Content-Type', contentType);
+      headers.delete('ETag');
 
       const entry: ManifestEntry = {
-        headers,
+        // The server reads `ETag` by this exact name.
+        headers: { ...Object.fromEntries(headers), ETag: `"${hash}"` },
         filePath: relative(clientDir, filePath),
       };
       return [pathname, entry] as const;
