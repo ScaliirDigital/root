@@ -1,4 +1,4 @@
-import { dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { CreatePreviewServer } from 'astro';
 
@@ -7,26 +7,28 @@ const preview: CreatePreviewServer = async ({
   host,
   port,
 }) => {
-  const serverDir = dirname(fileURLToPath(serverEntrypoint));
   const targetHost = host ?? 'localhost';
   const targetPort = port ?? 4321;
 
-  const proc = Bun.spawn(['bun', 'run', join(serverDir, 'index.mjs')], {
+  // `astro preview` may run on Node, where the `Bun` global does not exist.
+  const proc = spawn('bun', ['run', fileURLToPath(serverEntrypoint)], {
     env: { ...process.env, HOST: targetHost, PORT: String(targetPort) },
-    stdout: 'inherit',
-    stderr: 'inherit',
+    stdio: 'inherit',
+  });
+
+  const exited = new Promise<void>((resolve, reject) => {
+    proc.once('exit', () => resolve());
+    proc.once('error', reject);
   });
 
   return {
     host: targetHost,
     port: targetPort,
-    stop() {
+    async stop() {
       proc.kill();
-      return Promise.resolve();
+      await exited;
     },
-    closed() {
-      return proc.exited.then(() => {});
-    },
+    closed: () => exited,
   };
 };
 
