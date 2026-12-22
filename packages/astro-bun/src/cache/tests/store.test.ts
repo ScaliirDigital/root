@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1249,6 +1249,31 @@ describe('Cache', () => {
   });
 
   describe('handle disk failure', () => {
+    test('works from memory when the directory cannot be set up', async () => {
+      const log = spyOn(console, 'error').mockImplementation(() => {});
+      for (const [op, match] of [
+        ['mkdir', CACHE_DIR],
+        ['write', 'manifest.json'],
+      ] as const) {
+        const deps = fakeDeps();
+        deps.fs.failOnce(op, match);
+        const store = openStore(deps);
+
+        expect(await store.get('a'), op).toBeUndefined();
+        await store.set('a', entry(50));
+        await store.save();
+
+        expect(await store.get('a'), op).toBeDefined();
+        expect([...(await store.keys())], op).toEqual(['a']);
+        expect(deps.fs.files.size, op).toBe(0);
+        await store.delete('a');
+        expect(await store.get('a'), op).toBeUndefined();
+        await store.destroy();
+      }
+      expect(log).toHaveBeenCalledTimes(2);
+      log.mockRestore();
+    });
+
     test('keeps the entry in memory when writing fails', async () => {
       const deps = fakeDeps();
       deps.fs.failOnce('write', 'h_a.json');

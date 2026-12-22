@@ -79,6 +79,8 @@ type StoreState = {
   /** Settles when all disk changes so far are done. Never rejects. */
   diskQueue: Promise<void>;
   pendingLoads: Map<string, Promise<CacheEntry | undefined>>;
+  /** Whether the cache directory could not be set up. Memory still works. */
+  isMemoryOnly: boolean;
   ready: Promise<void> | true;
   deps: StoreDeps;
 };
@@ -689,11 +691,15 @@ export function createCacheStore(
     pendingWrites: new Map(),
     diskQueue: Promise.resolve(),
     pendingLoads: new Map(),
+    isMemoryOnly: false,
     ready: true,
     deps,
   };
 
-  state.ready = initFromDisk(state);
+  state.ready = initFromDisk(state).catch((error: unknown) => {
+    state.isMemoryOnly = true;
+    console.error('Cache directory failed, using memory only:', error);
+  });
 
   return {
     async get(key) {
@@ -740,6 +746,7 @@ export function createCacheStore(
       }
 
       evictUntilUnderBudget(state);
+      if (state.isMemoryOnly) return;
 
       state.pendingWrites.set(key, { value, data, file });
       state.usage.delete(key);
