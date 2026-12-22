@@ -8,7 +8,7 @@ import { registerCache } from './cache';
 import { buildImageCacheKey } from './cache/images.ts';
 import { createCacheServer } from './cache/serve.ts';
 import { resolveCompressed } from './compression/serve.ts';
-import { findAdapterDir } from './paths.ts';
+import { findAdapterDir, isServableFile } from './paths.ts';
 import type { AdapterOptions, CacheServer, ManifestEntry } from './types.ts';
 
 const CACHE_HEADER = 'x-astro-cache';
@@ -88,46 +88,63 @@ const host =
       : 'localhost'
     : config.host);
 
+/** Decode a URL pathname. Returns `undefined` if it cannot name a resource. */
+function decodePathname(pathname: string): string | undefined {
+  try {
+    const decoded = decodeURIComponent(pathname);
+    return decoded.includes('\0') ? undefined : decoded;
+  } catch {
+    return undefined;
+  }
+}
+
 export const server = Bun.serve({
   port,
   hostname: host,
   async fetch(request, server) {
     const url = new URL(request.url);
-    const pathname = decodeURIComponent(url.pathname);
+    const pathname = decodePathname(url.pathname);
+    if (pathname === undefined) {
+      return new Response('Bad Request', { status: 400 });
+    }
+
     const acceptEncoding = request.headers.get('accept-encoding') ?? '';
     const clientAddress = server.requestIP(request)?.address;
 
     if (request.method === 'GET' || request.method === 'HEAD') {
       const meta = staticManifest.get(pathname);
       if (meta) {
-        const headers = new Headers(meta.headers);
-        headers.set(CACHE_HEADER, 'STATIC');
-
-        if (request.headers.get('if-none-match') === meta.headers.ETag) {
-          headers.delete('Content-Length');
-          headers.delete('Content-Type');
-          return new Response(null, { status: 304, headers });
-        }
-
         const fullPath = join(clientDir, meta.filePath);
-        const { path: servePath, encoding } = resolveCompressed(
-          fullPath,
-          acceptEncoding,
-        );
+        if (isServableFile(clientDir, fullPath)) {
+          const headers = new Headers(meta.headers);
+          headers.set(CACHE_HEADER, 'STATIC');
 
-        if (encoding) {
-          headers.set('Content-Encoding', encoding);
-          headers.delete('Content-Length');
+          if (request.headers.get('if-none-match') === meta.headers.ETag) {
+            headers.delete('Content-Length');
+            headers.delete('Content-Type');
+            return new Response(null, { status: 304, headers });
+          }
+
+          const { path: servePath, encoding } = resolveCompressed(
+            clientDir,
+            fullPath,
+            acceptEncoding,
+          );
+
+          if (encoding) {
+            headers.set('Content-Encoding', encoding);
+            headers.delete('Content-Length');
+          }
+          headers.set('Vary', 'Accept-Encoding');
+
+          return new Response(Bun.file(servePath), { status: 200, headers });
         }
-        headers.set('Vary', 'Accept-Encoding');
-
-        return new Response(Bun.file(servePath), { status: 200, headers });
       }
 
-      const file = Bun.file(join(clientDir, pathname));
-      if (await file.exists()) {
-        const fullPath = join(clientDir, pathname);
+      const fullPath = join(clientDir, pathname);
+      if (isServableFile(clientDir, fullPath)) {
         const { path: servePath, encoding } = resolveCompressed(
+          clientDir,
           fullPath,
           acceptEncoding,
         );

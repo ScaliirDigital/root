@@ -201,7 +201,7 @@ describe('Compression', () => {
       await writeFile(filePath, 'original');
       await writeFile(`${filePath}.br`, 'compressed');
 
-      const result = resolveCompressed(filePath, 'br, gzip, deflate');
+      const result = resolveCompressed(tmpDir, filePath, 'br, gzip, deflate');
 
       expect(result.encoding).toBe('br');
       expect(result.path).toBe(`${filePath}.br`);
@@ -212,7 +212,7 @@ describe('Compression', () => {
       await writeFile(filePath, 'original');
       await writeFile(`${filePath}.gz`, 'compressed');
 
-      const result = resolveCompressed(filePath, 'gzip, deflate');
+      const result = resolveCompressed(tmpDir, filePath, 'gzip, deflate');
 
       expect(result.encoding).toBe('gzip');
       expect(result.path).toBe(`${filePath}.gz`);
@@ -224,7 +224,7 @@ describe('Compression', () => {
       await writeFile(`${filePath}.br`, 'br-compressed');
       await writeFile(`${filePath}.gz`, 'gz-compressed');
 
-      const result = resolveCompressed(filePath, 'br, gzip');
+      const result = resolveCompressed(tmpDir, filePath, 'br, gzip');
 
       expect(result.encoding).toBe('br');
       expect(result.path).toBe(`${filePath}.br`);
@@ -235,7 +235,7 @@ describe('Compression', () => {
       await writeFile(filePath, 'original');
       await writeFile(`${filePath}.gz`, 'compressed');
 
-      const result = resolveCompressed(filePath, 'br, gzip');
+      const result = resolveCompressed(tmpDir, filePath, 'br, gzip');
 
       expect(result.encoding).toBe('gzip');
       expect(result.path).toBe(`${filePath}.gz`);
@@ -245,7 +245,7 @@ describe('Compression', () => {
       const filePath = join(tmpDir, 'app.js');
       await writeFile(filePath, 'original');
 
-      const result = resolveCompressed(filePath, 'br');
+      const result = resolveCompressed(tmpDir, filePath, 'br');
 
       expect(result.encoding).toBeNull();
       expect(result.path).toBe(filePath);
@@ -255,7 +255,7 @@ describe('Compression', () => {
       const filePath = join(tmpDir, 'app.js');
       await writeFile(filePath, 'original');
 
-      const result = resolveCompressed(filePath, 'gzip');
+      const result = resolveCompressed(tmpDir, filePath, 'gzip');
 
       expect(result.encoding).toBeNull();
       expect(result.path).toBe(filePath);
@@ -267,7 +267,7 @@ describe('Compression', () => {
       await writeFile(`${filePath}.br`, 'compressed');
       await writeFile(`${filePath}.gz`, 'compressed');
 
-      const result = resolveCompressed(filePath, 'identity');
+      const result = resolveCompressed(tmpDir, filePath, 'identity');
 
       expect(result.encoding).toBeNull();
       expect(result.path).toBe(filePath);
@@ -278,7 +278,7 @@ describe('Compression', () => {
       await writeFile(filePath, 'original');
       await writeFile(`${filePath}.br`, 'compressed');
 
-      const result = resolveCompressed(filePath, '');
+      const result = resolveCompressed(tmpDir, filePath, '');
 
       expect(result.encoding).toBeNull();
       expect(result.path).toBe(filePath);
@@ -290,10 +290,34 @@ describe('Compression', () => {
       await writeFile(`${filePath}.br`, 'br-compressed');
       await writeFile(`${filePath}.gz`, 'gz-compressed');
 
-      const result = resolveCompressed(filePath, 'gzip');
+      const result = resolveCompressed(tmpDir, filePath, 'gzip');
 
       expect(result.encoding).toBe('gzip');
       expect(result.path).toBe(`${filePath}.gz`);
+    });
+  });
+
+  describe('variant', () => {
+    describe('resolve', () => {
+      test('skips a link that points outside the client directory', async () => {
+        const clientDir = join(tmpDir, 'client');
+        const siblingDir = join(tmpDir, 'client-foo');
+        await mkdir(clientDir);
+        await mkdir(siblingDir);
+
+        const secretPath = join(siblingDir, 'secret.txt');
+        await writeFile(secretPath, 'secret');
+
+        const filePath = join(clientDir, 'app.js');
+        await writeFile(filePath, 'original');
+        await symlink(secretPath, `${filePath}.br`);
+        await writeFile(`${filePath}.gz`, 'compressed');
+
+        const result = resolveCompressed(clientDir, filePath, 'br, gzip');
+
+        expect(result.encoding).toBe('gzip');
+        expect(result.path).toBe(`${filePath}.gz`);
+      });
     });
   });
 });

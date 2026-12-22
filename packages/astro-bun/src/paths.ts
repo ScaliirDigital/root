@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 
 const ADAPTER_DIR_NAME = '.astro-bun-adapter';
 const MAX_LOOKUP_DEPTH = 5;
@@ -22,4 +22,20 @@ export function findAdapterDir(start: string): string {
     dir = parent;
   }
   throw new Error(`Could not find ${ADAPTER_DIR_NAME} from ${start}`);
+}
+
+/**
+ * Check that `path` is an existing file whose real location, with all links
+ * resolved, is inside the client directory.
+ */
+export function isServableFile(clientDir: string, path: string): boolean {
+  try {
+    // Check the unresolved path first: `file.txt/` must not pass as `file.txt`.
+    return (
+      statSync(path).isFile() &&
+      realpathSync(path).startsWith(`${realpathSync(clientDir)}${sep}`)
+    );
+  } catch {
+    return false;
+  }
 }
