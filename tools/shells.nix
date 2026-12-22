@@ -73,12 +73,16 @@ in {
         "rustfs --version"
       ];
 
-      # Fetches dependencies while the network is open.
+      workdirs = ["packages/document"];
+      hosts = [
+        "index.crates.io"
+        "static.crates.io"
+      ];
+
       prefetch = [
         "cargo fetch --locked"
       ];
 
-      # Routine checks, run from each verification directory of the plan.
       verify = {
         fix = "cargo fmt";
         format = "cargo fmt --check";
