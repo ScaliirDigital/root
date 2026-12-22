@@ -253,6 +253,25 @@ describe('Adapter', () => {
         expect(readServerOptions(config).imageEndpointRoute).toBe(expected);
       }
     });
+
+    test('shares images between hosts only with its own endpoint', async () => {
+      const cases = [
+        [undefined, false],
+        ['astro/assets/endpoint/node', false],
+        ['astro/assets/endpoint/generic', true],
+        ['./src/image-endpoint.ts', true],
+      ] as const;
+
+      for (const [entrypoint, expected] of cases) {
+        const { config } = await setUp(bun(), {
+          config: createConfig({ image: { endpoint: { entrypoint } } }),
+        });
+
+        expect(readServerOptions(config).imagesDependOnHost, entrypoint).toBe(
+          expected,
+        );
+      }
+    });
   });
 
   describe('connect server', () => {

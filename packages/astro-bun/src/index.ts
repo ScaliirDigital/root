@@ -18,6 +18,12 @@ export type { AdapterOptions } from './types.ts';
 const VIRTUAL_MODULE_ID = 'virtual:@scale.digital/astro-bun/config';
 const RESOLVED_VIRTUAL_MODULE_ID = `\0${VIRTUAL_MODULE_ID}`;
 
+/**
+ * Image endpoint for builds. It does not use the host of the request, so its
+ * images are the same for all hosts.
+ */
+const NODE_IMAGE_ENDPOINT = 'astro/assets/endpoint/node';
+
 function getAdapter(): AstroAdapter {
   return {
     name: '@scale.digital/astro-bun',
@@ -89,7 +95,7 @@ export default function bun(
                 currentConfig.image.endpoint.entrypoint ??
                 (options.command === 'dev'
                   ? 'astro/assets/endpoint/dev'
-                  : 'astro/assets/endpoint/node'),
+                  : NODE_IMAGE_ENDPOINT),
             },
           },
           session:
@@ -145,6 +151,8 @@ export default function bun(
           imageEndpointRoute: doneConfig.image.endpoint.route.startsWith('/')
             ? doneConfig.image.endpoint.route
             : `/${doneConfig.image.endpoint.route}`,
+          imagesDependOnHost:
+            doneConfig.image.endpoint.entrypoint !== NODE_IMAGE_ENDPOINT,
           cache:
             !isDevMode && adapterConfig?.cache
               ? {

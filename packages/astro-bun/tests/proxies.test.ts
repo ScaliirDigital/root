@@ -18,7 +18,7 @@ type Site = {
   /** Value of the adapter option. */
   trustedProxies?: string[];
   /** Value of `security.allowedDomains` in Astro. */
-  allowedDomains?: { hostname: string; protocol: string }[];
+  allowedDomains?: { hostname: string; protocol: string; port?: string }[];
 };
 
 const ALLOWED_DOMAINS = [{ hostname: 'site.example', protocol: 'https' }];
@@ -35,6 +35,14 @@ const SITES = {
   restrictedUnlisted: {
     trustedProxies: ['10.0.0.0/8'],
     allowedDomains: ALLOWED_DOMAINS,
+  },
+  restrictedOnly: {
+    allowedDomains: [
+      { hostname: 'site.example', protocol: 'https' },
+      { hostname: 'site.example', protocol: 'http' },
+      { hostname: 'site.example', protocol: 'https', port: '8443' },
+      { hostname: 'other.example', protocol: 'https' },
+    ],
   },
 } satisfies Record<string, Site>;
 
@@ -58,6 +66,7 @@ function astroModules({ trustedProxies, allowedDomains }: Site) {
           warmOnInit: false,
         },
         imageEndpointRoute: '/_image',
+        imagesDependOnHost: false,
         staticCacheControl: 'public, max-age=60',
         host: '127.0.0.1',
         port: 0,
@@ -163,6 +172,19 @@ function request(
   headers: Record<string, string> = {},
 ): Promise<Response> {
   return fetch(`${origins[site]}${path}`, { headers });
+}
+
+/** Expect a cached page that was rendered for `url`. */
+async function expectCachedPage(
+  site: SiteName,
+  headers: Record<string, string>,
+  status: 'HIT' | 'MISS',
+  url: string,
+): Promise<void> {
+  const response = await request(site, '/cached', headers);
+  const message = `${site} ${JSON.stringify(headers)}`;
+  expect(await response.json(), message).toMatchObject({ url });
+  expect(response.headers.get('x-astro-cache'), message).toBe(status);
 }
 
 /** Submit a form as a browser does from a page of `origin`. */
@@ -317,6 +339,65 @@ describe('Server', () => {
         );
 
         expect(response.status, site).toBe(403);
+      }
+    });
+  });
+
+  describe('request cached page through proxy', () => {
+    test('separates protocol and host of a listed proxy', async () => {
+      const origins = [
+        'https://a.example',
+        'http://a.example',
+        'https://b.example',
+        'https://a.example:8443',
+      ];
+
+      for (const status of ['MISS', 'HIT'] as const) {
+        for (const origin of origins) {
+          const { protocol, host } = new URL(origin);
+          const headers = {
+            'X-Forwarded-Proto': protocol.slice(0, -1),
+            'X-Forwarded-Host': host,
+          };
+          await expectCachedPage('listed', headers, status, `${origin}/cached`);
+        }
+      }
+    });
+
+    test('ignores rejected values', async () => {
+      for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
+        const url = `${origins[site]}/cached`;
+
+        await expectCachedPage(site, FORWARDED, 'MISS', url);
+        await expectCachedPage(site, {}, 'HIT', url);
+      }
+    });
+
+    test('separates values that Astro applies itself', async () => {
+      const https = {
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'site.example',
+      };
+      const cases: [Record<string, string>, string][] = [
+        [https, 'https://site.example'],
+        [{ ...https, 'X-Forwarded-Proto': 'http' }, 'http://site.example'],
+        [
+          { ...https, 'X-Forwarded-Host': 'other.example' },
+          'https://other.example',
+        ],
+        [{ ...https, 'X-Forwarded-Port': '8443' }, 'https://site.example:8443'],
+        [{}, origins.restrictedOnly],
+      ];
+
+      for (const status of ['MISS', 'HIT'] as const) {
+        for (const [headers, origin] of cases) {
+          await expectCachedPage(
+            'restrictedOnly',
+            headers,
+            status,
+            `${origin}/cached`,
+          );
+        }
       }
     });
   });

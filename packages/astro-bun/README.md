@@ -163,14 +163,17 @@ The cache is opt-in and applies only to SSR responses that explicitly opt in via
 
 ### Cache key
 
-Each combination of path and query string is stored separately, so `/blog?page=1` and `/blog?page=2` never share a response.
+Each combination of protocol, host, port, path and query string is stored separately. `/blog?page=1` and `/blog?page=2` never share a response, and neither do `https://site.example/blog` and `https://www.site.example/blog`.
 
+- Upper case in the host and an explicit default port do not matter: `Site.example:443` and `site.example` share an entry over `https`.
+- Behind a proxy in [`trustedProxies`](#reverse-proxy), the accepted forwarded protocol and host count. Rejected values do not.
+- Without `trustedProxies` but with `security.allowedDomains`, the headers `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Forwarded-Port` count too, because Astro reads them itself. Different spellings of their values are separate entries.
 - The order of different parameters does not matter: `?a=1&b=2` and `?b=2&a=1` share an entry.
 - The order of repeated parameters matters: `?tag=a&tag=b` and `?tag=b&tag=a` are separate entries.
 - Different spellings of a URL are separate entries, for example `?q=a+b` and `?q=a%20b`.
 - Every parameter counts, including tracking parameters such as `utm_source`.
 
-The image endpoint is an exception. Only the parameters that change the image count there.
+The image endpoint is an exception. Only the parameters that change the image count there, and all protocols and hosts share the images of the default endpoint. If you set another `image.endpoint.entrypoint` in Astro, each protocol and host has its own entries.
 
 ### Response header: `x-astro-cache`
 
@@ -206,14 +209,14 @@ import {
   unstable_expirePath,
 } from '@scale.digital/astro-bun/cache';
 
-// Invalidate a single path with all its query variants
+// Invalidate a single path for all protocols and hosts, with all query variants
 await unstable_expirePath('/blog/my-post');
 
 // Invalidate all pages
 await unstable_expireAll();
 ```
 
-`unstable_expirePath` takes the decoded path without a query, for example `/café`. It covers all query variants of the path, but no paths below it: `/blog` does not cover `/blog/my-post`.
+`unstable_expirePath` takes the decoded path without a query, for example `/café`. It covers all protocols, hosts and query variants of the path, but no paths below it: `/blog` does not cover `/blog/my-post`.
 
 `unstable_expireAll` keeps optimized images. To remove them, expire the path of the image endpoint, which is `/_image` by default.
 
