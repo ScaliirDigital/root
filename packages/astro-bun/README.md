@@ -74,9 +74,9 @@ Set `compress: false` to skip this step if you handle compression elsewhere (e.g
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `maxByteSize` | `number` | `104857600` (100 MB) | Maximum on-disk size of the cache. Oldest entries are evicted when the limit is reached. |
-| `cacheDir` | `string` | OS temp dir | Directory where cache files are stored. |
-| `warmOnInit` | `boolean` | `true` | Read the cache index on server start. Set `false` for faster startup at the cost of an empty cache on first request. |
+| `maxByteSize` | `number` | `52428800` (50 MiB) | Maximum size of the entries kept in memory. The oldest entries are evicted from memory first and stay on disk. |
+| `cacheDir` | `string` | `dist/server/.astro-bun-adapter/cache` | Directory where cache files are stored. |
+| `warmOnInit` | `boolean` | `false` | Load stored entries into memory on server start. Otherwise they are read from disk on first request. |
 
 ### Example
 
@@ -90,7 +90,7 @@ export default defineConfig({
     cache: {
       maxByteSize: 500 * 1024 * 1024,
       cacheDir: '/var/cache/astro-bun',
-      warmOnInit: false,
+      warmOnInit: true,
     },
     staticCacheControl: 'public, max-age=3600, must-revalidate',
   }),
