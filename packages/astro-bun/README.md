@@ -63,12 +63,50 @@ All options are optional.
 | `cache` | `boolean \| CacheOptions` | `false` | Enable the Stale-While-Revalidate response cache. Pass `true` for defaults, or an object to customize. |
 | `compress` | `boolean` | `true` | Generate Brotli and gzip versions of static assets at build time. |
 | `staticCacheControl` | `string` | `public, max-age=86400, must-revalidate` | `Cache-Control` header for non-hashed static assets. |
+| `trustedProxies` | `string[]` | off | IP addresses and CIDR ranges of the reverse proxies whose forwarded headers count. See [Reverse proxy](#reverse-proxy). |
 
 ### Compression
 
 When `compress: true` (the default), the adapter generates `.br` and `.gz` versions of compressible static assets (`.css`, `.js`, `.html`, `.svg`, `.json`, `.xml`, `.txt`, `.mjs`) during `astro build`. At request time, the server reads the `Accept-Encoding` header and serves the matching pre-compressed file when available, falling back to the original.
 
 Set `compress: false` to skip this step if you handle compression elsewhere (e.g. a custom build pipeline) or if the additional build time is a concern.
+
+### Reverse proxy
+
+Behind a reverse proxy, the server sees the address of the proxy and usually `http` as the protocol. Astro then rejects form submissions of your own site, because their origin does not match the request URL. List the addresses of your proxies to use the visitor address, host and protocol that they forward:
+
+```ts
+adapter: bun({
+  trustedProxies: ['127.0.0.1', '::1', '10.0.0.0/8'],
+}),
+```
+
+Each entry is an IP address or a CIDR range. An invalid entry stops the build and `astro dev`. An empty list turns the option off. The list is fixed at build time, so rebuild the site after a change.
+
+> **Warning**
+>
+> List only proxies that you control. Each of them must
+>
+> - set or overwrite `X-Forwarded-Proto` and `X-Forwarded-Host`, and
+> - set `X-Forwarded-For` or append the address of its client.
+>
+> A proxy that passes these headers on unchanged lets visitors forge their address, the host and the protocol.
+
+The server reads the headers only if the connection comes from a listed address:
+
+| Header | Value used |
+| --- | --- |
+| `X-Forwarded-For` | The last address that is not a listed proxy, as `clientAddress`. If there is none, or if that value is not a plain IP address, the address of the connection counts. An address with a port is not valid. |
+| `X-Forwarded-Proto` | The last value, if it is `http` or `https`. |
+| `X-Forwarded-Host` | The last value, if it is a host name or IP address with an optional port. A proxy on a special port must include the port here. |
+
+An invalid or missing value leaves that part of the request as it arrived. Other headers such as `Forwarded`, `X-Real-IP` and `X-Forwarded-Port` are not supported.
+
+With the option on, your site code sees only the accepted value in each of the three headers. Values that were not accepted are removed, and so is `X-Forwarded-Port`. The full `X-Forwarded-For` chain is not available. The `Host` header stays as it arrived.
+
+If you set [`security.allowedDomains`](https://docs.astro.build/en/reference/configuration-reference/#securityalloweddomains) in Astro, a forwarded host or protocol counts only if that setting allows it. Without it, every valid host from a listed proxy counts.
+
+The option has no effect on requests in `astro dev`.
 
 ### `CacheOptions`
 

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import options from 'virtual:@scale.digital/astro-bun/config';
+import { App } from 'astro/app';
 import { createApp } from 'astro/app/entrypoint';
 import { setGetEnv } from 'astro/env/setup';
 import { registerCache } from './cache';
@@ -10,6 +11,7 @@ import { buildPageCacheKey } from './cache/pages.ts';
 import { createCacheServer } from './cache/serve.ts';
 import { resolveCompressed } from './compression/serve.ts';
 import { decodePathname, findAdapterDir, isServableFile } from './paths.ts';
+import { applyForwardedHeaders, createProxyMatcher } from './proxies.ts';
 import type { AdapterOptions, CacheServer, ManifestEntry } from './types.ts';
 
 const CACHE_HEADER = 'x-astro-cache';
@@ -112,6 +114,19 @@ const ssrHandler = async (
   return response;
 };
 
+const isTrustedProxy = config.trustedProxies?.length
+  ? createProxyMatcher(config.trustedProxies)
+  : undefined;
+
+/** Without `security.allowedDomains`, Astro does not restrict the host. */
+function isAllowedHost(host: string, protocol: string): boolean {
+  const allowedDomains = app.getAllowedDomains();
+  return (
+    !allowedDomains?.length ||
+    App.validateForwardedHost(host, allowedDomains, protocol)
+  );
+}
+
 let cacheServer: CacheServer | undefined;
 if (config.cache) {
   const buildId = readFileSync(join(adapterDir, 'build-id'), 'utf-8').trim();
@@ -150,7 +165,15 @@ const host =
 export const server = Bun.serve({
   port,
   hostname: host,
-  async fetch(request, server) {
+  async fetch(incoming, server) {
+    const address = server.requestIP(incoming)?.address;
+    const { request, clientAddress } = isTrustedProxy
+      ? applyForwardedHeaders(incoming, {
+          address,
+          isTrustedProxy,
+          isAllowedHost,
+        })
+      : { request: incoming, clientAddress: address };
     const url = new URL(request.url);
     const pathname = decodePathname(url.pathname);
     if (pathname === undefined) {
@@ -158,7 +181,6 @@ export const server = Bun.serve({
     }
 
     const acceptEncoding = request.headers.get('accept-encoding') ?? '';
-    const clientAddress = server.requestIP(request)?.address;
 
     if (request.method === 'GET' || request.method === 'HEAD') {
       const meta = staticManifest.get(pathname);

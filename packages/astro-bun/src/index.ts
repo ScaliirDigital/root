@@ -10,6 +10,7 @@ import type {
 } from 'astro';
 import { compressStaticAssets } from './compression/index.ts';
 import { generateStaticManifest } from './manifest.ts';
+import { createProxyMatcher } from './proxies.ts';
 import type { AdapterOptions } from './types.ts';
 
 export type { AdapterOptions } from './types.ts';
@@ -49,6 +50,11 @@ type BunAdapterConfig = {
   staticCacheControl?: string;
   cache?: boolean | CacheConfig;
   compress?: boolean;
+  /**
+   * Addresses and CIDR ranges of the reverse proxies whose `X-Forwarded-For`,
+   * `X-Forwarded-Proto` and `X-Forwarded-Host` headers count.
+   */
+  trustedProxies?: string[];
 };
 
 export default function bun(
@@ -58,6 +64,7 @@ export default function bun(
     adapterConfig?.staticCacheControl ??
     'public, max-age=86400, must-revalidate';
   const compress = adapterConfig?.compress ?? true;
+  const trustedProxies = adapterConfig?.trustedProxies;
 
   let config: AstroConfig | undefined;
   let command: string | undefined;
@@ -116,6 +123,8 @@ export default function bun(
       'astro:config:done': ({ setAdapter, config: doneConfig }) => {
         config = doneConfig;
         const isDevMode = command === 'dev';
+        // Throws for an invalid entry, so that a mistake stops the build.
+        if (trustedProxies) createProxyMatcher(trustedProxies);
         const cacheConfig: CacheConfig =
           typeof adapterConfig?.cache === 'object' ? adapterConfig.cache : {};
 
@@ -146,6 +155,7 @@ export default function bun(
                   warmOnInit: cacheConfig.warmOnInit ?? false,
                 }
               : false,
+          trustedProxies,
         };
 
         setAdapter(getAdapter());

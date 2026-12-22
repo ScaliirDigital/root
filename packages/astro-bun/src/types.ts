@@ -18,6 +18,8 @@ export type AdapterOptions = {
   imageEndpointRoute: string;
   /** Cache configuration. `false` disables caching. */
   cache: false | CacheOptions;
+  /** Addresses and CIDR ranges of the proxies whose headers count. */
+  trustedProxies?: string[];
 };
 
 /** Resolved cache configuration. */

@@ -193,6 +193,32 @@ describe('Adapter', () => {
     });
   });
 
+  describe('set up trusted proxies', () => {
+    test('leaves the option off by default', async () => {
+      const { config } = await setUp(bun());
+
+      expect(readServerOptions(config).trustedProxies).toBeUndefined();
+    });
+
+    test('passes the entries to the server', async () => {
+      const trustedProxies = ['127.0.0.1', '::1', '10.0.0.0/8'];
+      const { config } = await setUp(bun({ trustedProxies }));
+
+      expect(readServerOptions(config).trustedProxies).toEqual(trustedProxies);
+    });
+
+    test('stops at an invalid entry', async () => {
+      const trustedProxies = ['127.0.0.1', 'localhost'];
+
+      for (const command of ['dev', 'build'] as const) {
+        await expect(
+          setUp(bun({ trustedProxies }), { command }),
+          command,
+        ).rejects.toThrow('Invalid entry "localhost"');
+      }
+    });
+  });
+
   describe('set up images', () => {
     test('selects the image endpoint for the command', async () => {
       const entrypoints = {
