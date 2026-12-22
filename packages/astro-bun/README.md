@@ -1,18 +1,15 @@
 # @scale.digital/astro-bun
 
-A native Bun adapter for Astro 6 — runs SSR, hybrid, and static sites directly on `Bun.serve`.
+A native Bun adapter for Astro 7 — runs SSR, hybrid, and static sites directly on `Bun.serve`.
 
 > **Status: pre-1.0**
 >
 > This adapter is in active development and is used in production by Scaliir Digital.
 >
-> Currently validated with Astro 6.3.7 using the Qwik Astro integration:
+> Currently validated with Astro 7.5.3 on Bun 1.4.5: prerendered pages, SSR routes, sessions, image optimization and CSP headers.
 >
-> - `astro` 6.3.7
-> - `@qwik.dev/astro` 1.0.1
-> - `@qwik.dev/core` 2.0.0-beta.35
->
-> Other Astro setups may work, but have not been validated yet.
+> UI framework integrations may work, but have not been validated with Astro 7 yet.
+> Projects on Astro 6 can stay on version 0.1.3.
 > The public API may change in minor versions until 1.0.
 
 ## Features
@@ -30,10 +27,10 @@ bun add @scale.digital/astro-bun
 
 Requirements:
 
-- Astro `^6.3.0`
-- Bun `>=1.3.0`
+- Astro `^7.5.3`
+- Bun `>=1.4.5`
 
-Astro itself uses Node tooling at build time. Node `>=22.12` is required for `astro build`. The runtime is Bun-only.
+Astro itself uses Node tooling at build time. Node `>=22.23.4` is required for `astro build`. The runtime is Bun-only.
 
 ## Quick start
 
@@ -52,10 +49,10 @@ Build and run:
 
 ```sh
 bun run build
-bun run ./dist/server/index.mjs
+bun run ./dist/server/entry.mjs
 ```
 
-The server will start on `PORT` (default `4321`) and `HOST` (default `0.0.0.0`).
+The server will start on `PORT` (default `4321`) and `HOST` (default `localhost`). Set `HOST=0.0.0.0` to accept connections from other machines.
 
 ## Configuration
 
@@ -141,25 +138,28 @@ Routes without `s-maxage` are passed through and tagged `BYPASS`.
 Two functions are exposed for on-demand invalidation:
 
 ```ts
-import { expireAll, expirePath } from '@scale.digital/astro-bun/cache';
+import {
+  unstable_expireAll,
+  unstable_expirePath,
+} from '@scale.digital/astro-bun/cache';
 
 // Invalidate a single path
-await expirePath('/blog/my-post');
+await unstable_expirePath('/blog/my-post');
 
 // Invalidate the entire cache
-await expireAll();
+await unstable_expireAll();
 ```
 
 Both functions are safe to call when the cache is disabled — they become no-ops.
 
-Typical use: call `expirePath` from a webhook after content updates in a CMS.
+Typical use: call `unstable_expirePath` from a webhook after content updates in a CMS.
 
 ## Environment variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `4321` | Port the server listens on. |
-| `HOST` | `0.0.0.0` | Hostname or IP the server binds to. |
+| `HOST` | `localhost` | Hostname or IP the server binds to. |
 
 ## Acknowledgements
 
