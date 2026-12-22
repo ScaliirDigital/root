@@ -1,3 +1,4 @@
 [test]
 coverage = true
 coverageThreshold = { lines = 1.0, functions = 1.0, statements = 1.0 }
+coveragePathIgnorePatterns = ["**/tests/**"]
