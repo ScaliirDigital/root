@@ -97,6 +97,14 @@ export default defineConfig({
 });
 ```
 
+## Custom error pages
+
+Add `src/pages/404.astro` and `src/pages/500.astro` to replace the default responses for unknown paths and failing routes. Both pages can be prerendered or rendered on demand.
+
+Prerendered error pages are read from the client directory. They keep the status of the error and headers such as `Content-Security-Policy`, and are never stored in the cache.
+
+An API endpoint that returns an empty 404 or 500 keeps its own response.
+
 ## Caching
 
 The cache is opt-in and applies only to SSR responses that explicitly opt in via `Cache-Control: s-maxage=N`. Static assets are served from disk with their own `Cache-Control` (see `staticCacheControl`).
@@ -116,7 +124,7 @@ The cache is opt-in and applies only to SSR responses that explicitly opt in via
 | `HIT` | Fresh cached response served. |
 | `STALE` | Stale cached response served; background revalidation in progress. |
 | `MISS` | No cache entry; response was rendered and stored. |
-| `BYPASS` | Route opted out of caching (no `s-maxage` directive). |
+| `BYPASS` | Route opted out of caching (no `s-maxage` directive), or the response is a prerendered error page. |
 | `STATIC` | Static asset served from disk; cache not applicable. |
 
 ### Opting routes into the cache
