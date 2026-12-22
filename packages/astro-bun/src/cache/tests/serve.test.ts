@@ -268,6 +268,28 @@ describe('Cache', () => {
       await (await server(req('/page'), '/page')).text();
       expect(origin).toHaveBeenCalledTimes(2);
     });
+
+    test('renders again after a failed render', async () => {
+      let n = 0;
+      const origin = mock(async (_r: Request) => {
+        n++;
+        if (n === 1) throw new Error('render failed');
+        return new Response('v2', {
+          headers: { 'cache-control': 's-maxage=60' },
+        });
+      });
+      const { server } = makeServer(origin);
+
+      await expect(server(req('/page'), '/page')).rejects.toThrow(
+        'render failed',
+      );
+      // An unhandled rejection would surface here and fail the test.
+      await new Promise((r) => setImmediate(r));
+
+      const second = await server(req('/page'), '/page');
+      expect(await second.text()).toBe('v2');
+      expect(origin).toHaveBeenCalledTimes(2);
+    });
   });
 
   describe('revalidate page', () => {
