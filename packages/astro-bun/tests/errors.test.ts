@@ -248,160 +248,170 @@ afterAll(async () => {
 });
 
 describe('Server', () => {
-  describe('request unknown path', () => {
-    test('returns the prerendered 404 page in both output forms', async () => {
-      for (const site of ['file', 'directory'] as const) {
-        await expectErrorPage(await request(site, '/unknown'), 404, site);
-      }
-    });
-
-    test('keeps the headers from Astro without the static cache headers', async () => {
-      const response = await request('file', '/unknown');
-
-      expect(response.headers.get('Content-Security-Policy')).toBe(POLICY);
-      expect(response.headers.get('ETag')).toBeNull();
-      expect(response.headers.get('Cache-Control')).toBeNull();
-    });
-
-    test('finds the page of a site with a base path', async () => {
-      const response = await request('based', '/docs/unknown');
-
-      await expectErrorPage(response, 404, 'based');
-    });
-
-    test('prefers the output form that Astro asks for', async () => {
-      const response = await request('localized', '/de/unknown');
-
-      await expectErrorPage(response, 404, 'localized');
-    });
-
-    test('drops the static cache header when the option has extra spaces', async () => {
-      const response = await request('padded', '/unknown');
-
-      expect(response.headers.get('Cache-Control')).toBeNull();
-      await expectErrorPage(response, 404, 'padded');
-    });
-
-    test('returns no body when the page links outside', async () => {
-      const response = await request('linked', '/unknown');
-
-      expect(response.status).toBe(404);
-      expect(await response.text()).toBe('');
-    });
-
-    test('keeps the default page of Astro when the site has none', async () => {
-      const response = await request('none', '/unknown');
-
-      expect(response.status).toBe(404);
-      expect(await response.text()).toContain('404: Not Found');
-    });
-
-    test('renders an error page on demand', async () => {
-      const response = await request('onDemand', '/unknown');
-
-      expect(response.status).toBe(404);
-      expect(await response.text()).toBe('on demand 404');
-    });
-
-    test('ignores a forged host', async () => {
-      const requests = [
-        { site: 'file', method: 'GET', path: '/unknown' },
-        { site: 'file', method: 'POST', path: '/404.html' },
-        { site: 'based', method: 'GET', path: '/docs/404.html' },
-      ] as const;
-
-      for (const host of ['attacker.example', 'localhost']) {
-        for (const { site, method, path } of requests) {
-          const response = await request(site, path, {
-            method,
-            headers: { Host: host },
-          });
-
-          await expectErrorPage(response, 404, `${host} ${method} ${path}`);
+  describe('unknown path', () => {
+    describe('request', () => {
+      test('returns the prerendered 404 page in both output forms', async () => {
+        for (const site of ['file', 'directory'] as const) {
+          await expectErrorPage(await request(site, '/unknown'), 404, site);
         }
-      }
-    });
-  });
+      });
 
-  describe('request failing page', () => {
-    test('returns the prerendered 500 page in both output forms', async () => {
-      for (const site of ['file', 'directory'] as const) {
-        await expectErrorPage(await request(site, '/failing'), 500, site);
-      }
-    });
+      test('keeps the headers from Astro without the static cache headers', async () => {
+        const response = await request('file', '/unknown');
 
-    test('keeps a cache header that Astro generated for the page', async () => {
-      const response = await request('file', '/failing');
+        expect(response.headers.get('Content-Security-Policy')).toBe(POLICY);
+        expect(response.headers.get('ETag')).toBeNull();
+        expect(response.headers.get('Cache-Control')).toBeNull();
+      });
 
-      expect(response.headers.get('Cache-Control')).toBe(PAGE_CACHE_CONTROL);
-    });
-  });
+      test('finds the page of a site with a base path', async () => {
+        const response = await request('based', '/docs/unknown');
 
-  describe('request empty page', () => {
-    test('returns the prerendered 404 page with the headers of the route', async () => {
-      for (const site of ['file', 'directory'] as const) {
-        const response = await request(site, '/empty');
+        await expectErrorPage(response, 404, 'based');
+      });
 
-        expect(response.headers.get('X-Route'), site).toBe('yes');
-        await expectErrorPage(response, 404, site);
-      }
-    });
-  });
+      test('prefers the output form that Astro asks for', async () => {
+        const response = await request('localized', '/de/unknown');
 
-  describe('request error page headers', () => {
-    test('returns the status and headers without a body', async () => {
-      for (const site of ['file', 'cached'] as const) {
-        for (const path of ['/unknown', '/empty', '/failing']) {
-          const label = `${site} ${path}`;
-          const get = await request(site, path);
-          const head = await request(site, path, { method: 'HEAD' });
-          get.headers.delete('Date');
-          head.headers.delete('Date');
+        await expectErrorPage(response, 404, 'localized');
+      });
 
-          expect(head.status, label).toBe(get.status);
-          expect(Object.fromEntries(head.headers), label).toEqual(
-            Object.fromEntries(get.headers),
-          );
-          expect(await get.text(), label).not.toBe('');
-          expect(await head.text(), label).toBe('');
+      test('drops the static cache header when the option has extra spaces', async () => {
+        const response = await request('padded', '/unknown');
+
+        expect(response.headers.get('Cache-Control')).toBeNull();
+        await expectErrorPage(response, 404, 'padded');
+      });
+
+      test('returns no body when the page links outside', async () => {
+        const response = await request('linked', '/unknown');
+
+        expect(response.status).toBe(404);
+        expect(await response.text()).toBe('');
+      });
+
+      test('keeps the default page of Astro when the site has none', async () => {
+        const response = await request('none', '/unknown');
+
+        expect(response.status).toBe(404);
+        expect(await response.text()).toContain('404: Not Found');
+      });
+
+      test('renders an error page on demand', async () => {
+        const response = await request('onDemand', '/unknown');
+
+        expect(response.status).toBe(404);
+        expect(await response.text()).toBe('on demand 404');
+      });
+
+      test('ignores a forged host', async () => {
+        const requests = [
+          { site: 'file', method: 'GET', path: '/unknown' },
+          { site: 'file', method: 'POST', path: '/404.html' },
+          { site: 'based', method: 'GET', path: '/docs/404.html' },
+        ] as const;
+
+        for (const host of ['attacker.example', 'localhost']) {
+          for (const { site, method, path } of requests) {
+            const response = await request(site, path, {
+              method,
+              headers: { Host: host },
+            });
+
+            await expectErrorPage(response, 404, `${host} ${method} ${path}`);
+          }
         }
-      }
+      });
     });
   });
 
-  describe('request error page with cache', () => {
-    test('never stores a prerendered error page', async () => {
-      const paths = [
-        ['/unknown', 404],
-        ['/empty', 404],
-        ['/failing', 500],
-      ] as const;
-
-      for (const [path, status] of paths) {
-        for (const attempt of ['first', 'second']) {
-          const label = `${attempt} ${path}`;
-          const response = await request('cached', path);
-
-          expect(response.headers.get('x-astro-cache'), label).toBe('BYPASS');
-          await expectErrorPage(response, status, label);
+  describe('failing page', () => {
+    describe('request', () => {
+      test('returns the prerendered 500 page in both output forms', async () => {
+        for (const site of ['file', 'directory'] as const) {
+          await expectErrorPage(await request(site, '/failing'), 500, site);
         }
-      }
+      });
+
+      test('keeps a cache header that Astro generated for the page', async () => {
+        const response = await request('file', '/failing');
+
+        expect(response.headers.get('Cache-Control')).toBe(PAGE_CACHE_CONTROL);
+      });
     });
+  });
 
-    test('still stores other responses', async () => {
-      const requests = [
-        ['cached', '/cacheable'],
-        ['onDemand', '/unknown'],
-      ] as const;
+  describe('empty page', () => {
+    describe('request', () => {
+      test('returns the prerendered 404 page with the headers of the route', async () => {
+        for (const site of ['file', 'directory'] as const) {
+          const response = await request(site, '/empty');
 
-      for (const [site, path] of requests) {
-        // The entry is stored once the first body has arrived.
-        const body = await (await request(site, path)).text();
-        const second = await request(site, path);
+          expect(response.headers.get('X-Route'), site).toBe('yes');
+          await expectErrorPage(response, 404, site);
+        }
+      });
+    });
+  });
 
-        expect(second.headers.get('x-astro-cache'), site).toBe('HIT');
-        expect(await second.text(), site).toBe(body);
-      }
+  describe('error page header', () => {
+    describe('request', () => {
+      test('returns the status and headers without a body', async () => {
+        for (const site of ['file', 'cached'] as const) {
+          for (const path of ['/unknown', '/empty', '/failing']) {
+            const label = `${site} ${path}`;
+            const get = await request(site, path);
+            const head = await request(site, path, { method: 'HEAD' });
+            get.headers.delete('Date');
+            head.headers.delete('Date');
+
+            expect(head.status, label).toBe(get.status);
+            expect(Object.fromEntries(head.headers), label).toEqual(
+              Object.fromEntries(get.headers),
+            );
+            expect(await get.text(), label).not.toBe('');
+            expect(await head.text(), label).toBe('');
+          }
+        }
+      });
+    });
+  });
+
+  describe('error page', () => {
+    describe('store', () => {
+      test('never stores a prerendered error page', async () => {
+        const paths = [
+          ['/unknown', 404],
+          ['/empty', 404],
+          ['/failing', 500],
+        ] as const;
+
+        for (const [path, status] of paths) {
+          for (const attempt of ['first', 'second']) {
+            const label = `${attempt} ${path}`;
+            const response = await request('cached', path);
+
+            expect(response.headers.get('x-astro-cache'), label).toBe('BYPASS');
+            await expectErrorPage(response, status, label);
+          }
+        }
+      });
+
+      test('still stores other responses', async () => {
+        const requests = [
+          ['cached', '/cacheable'],
+          ['onDemand', '/unknown'],
+        ] as const;
+
+        for (const [site, path] of requests) {
+          // The entry is stored once the first body has arrived.
+          const body = await (await request(site, path)).text();
+          const second = await request(site, path);
+
+          expect(second.headers.get('x-astro-cache'), site).toBe('HIT');
+          expect(await second.text(), site).toBe(body);
+        }
+      });
     });
   });
 });

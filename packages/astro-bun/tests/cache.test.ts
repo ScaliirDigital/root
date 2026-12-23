@@ -136,135 +136,140 @@ afterAll(async () => {
 
 // The tests share one cache, so each of them uses its own paths.
 describe('Server', () => {
-  describe('request cached page', () => {
-    test('returns the page of each host', async () => {
-      // The first host must not decide what the others receive.
-      const hosts = ['evil.example', HOST, `${HOST}:8080`];
+  describe('cached page', () => {
+    describe('request', () => {
+      test('returns the page of each host', async () => {
+        // The first host must not decide what the others receive.
+        const hosts = ['evil.example', HOST, `${HOST}:8080`];
 
-      for (const status of ['MISS', 'HIT'] as const) {
-        for (const host of hosts) await expectPage('/hosts', status, { host });
-      }
-    });
-
-    test('ignores the spelling of the host', async () => {
-      const content = contentOf('/spelling');
-
-      await expectPage('/spelling', 'MISS');
-      for (const host of ['Site.EXAMPLE', `${HOST}:80`]) {
-        await expectPage('/spelling', 'HIT', { host }, content);
-      }
-    });
-
-    test('returns the stale page of each host', async () => {
-      const hosts = ['evil.example', HOST];
-
-      for (const host of hosts) await expectPage('/stale', 'MISS', { host });
-      await Bun.sleep(1100);
-      for (const host of hosts) await expectPage('/stale', 'STALE', { host });
-
-      // Whether the new page is ready or not, it belongs to the same host.
-      for (const host of hosts) {
-        const response = await request('/stale', { host });
-        expect(await response.text()).toBe(contentOf('/stale', host));
-      }
-    });
-
-    test('renders once per host for concurrent requests', async () => {
-      const hosts = ['evil.example', HOST, 'evil.example', HOST];
-
-      const responses = await Promise.all(
-        hosts.map((host) => request('/slow', { host })),
-      );
-
-      const bodies = await Promise.all(responses.map((r) => r.text()));
-      expect(bodies).toEqual(hosts.map((host) => contentOf('/slow', host)));
-      const renders = responses.map((r) => r.headers.get('x-render'));
-      expect(new Set(renders).size).toBe(2);
-      expect(renders.slice(2)).toEqual(renders.slice(0, 2));
-    });
-
-    test('returns the page of each query string', async () => {
-      await expectSeparatePages(['/blog', '/blog?page=1', '/blog?page=2']);
-    });
-
-    test('ignores the order of different parameters', async () => {
-      await expectPage('/order?a=1&b=2', 'MISS');
-      await expectPage(
-        '/order?b=2&a=1',
-        'HIT',
-        {},
-        contentOf('/order?a=1&b=2'),
-      );
-    });
-
-    test('keeps the order of repeated parameters', async () => {
-      await expectSeparatePages(['/tags?tag=a&tag=b', '/tags?tag=b&tag=a']);
-    });
-
-    test('separates an encoded question mark from a query', async () => {
-      await expectSeparatePages([
-        '/question?page=2',
-        '/question%3Fpage=2',
-        '/_image?href=question.png',
-        '/_image%3Fhref=question.png',
-      ]);
-    });
-
-    test('treats a path that only starts like the image route as a page', async () => {
-      await expectSeparatePages([
-        '/_images?page=1',
-        '/_images?page=2',
-        '/_image/a?page=1',
-        '/_image/a?page=2',
-      ]);
-    });
-  });
-
-  describe('expire cached page', () => {
-    test('removes the path for every host and query', async () => {
-      const hosts = [HOST, 'other.example'];
-      const paths = ['/news', '/news?page=1'];
-
-      for (const host of hosts) {
-        for (const path of [...paths, '/news/post']) {
-          await expectPage(path, 'MISS', { host });
-          await expectPage(path, 'HIT', { host });
+        for (const status of ['MISS', 'HIT'] as const) {
+          for (const host of hosts)
+            await expectPage('/hosts', status, { host });
         }
-      }
+      });
 
-      expect((await request('/expire?path=/news')).status).toBe(200);
+      test('ignores the spelling of the host', async () => {
+        const content = contentOf('/spelling');
 
-      for (const host of hosts) {
-        for (const path of paths) await expectPage(path, 'MISS', { host });
-        await expectPage('/news/post', 'HIT', { host });
-      }
-    });
-  });
+        await expectPage('/spelling', 'MISS');
+        for (const host of ['Site.EXAMPLE', `${HOST}:80`]) {
+          await expectPage('/spelling', 'HIT', { host }, content);
+        }
+      });
 
-  describe('request cached image', () => {
-    test('renders once for all hosts', async () => {
-      const path = '/_image?href=shared.png';
+      test('returns the stale page of each host', async () => {
+        const hosts = ['evil.example', HOST];
 
-      await expectPage(path, 'MISS', { host: 'evil.example' });
-      await expectPage(path, 'HIT');
-    });
+        for (const host of hosts) await expectPage('/stale', 'MISS', { host });
+        await Bun.sleep(1100);
+        for (const host of hosts) await expectPage('/stale', 'STALE', { host });
 
-    test('renders per host when the endpoint depends on it', async () => {
-      const path = '/_image?href=separate.png';
-      const hosts = ['evil.example', HOST];
-
-      for (const status of ['MISS', 'HIT'] as const) {
+        // Whether the new page is ready or not, it belongs to the same host.
         for (const host of hosts) {
-          await expectPage(path, status, { host, server: separateImages });
+          const response = await request('/stale', { host });
+          expect(await response.text()).toBe(contentOf('/stale', host));
         }
-      }
+      });
+
+      test('renders once per host for concurrent requests', async () => {
+        const hosts = ['evil.example', HOST, 'evil.example', HOST];
+
+        const responses = await Promise.all(
+          hosts.map((host) => request('/slow', { host })),
+        );
+
+        const bodies = await Promise.all(responses.map((r) => r.text()));
+        expect(bodies).toEqual(hosts.map((host) => contentOf('/slow', host)));
+        const renders = responses.map((r) => r.headers.get('x-render'));
+        expect(new Set(renders).size).toBe(2);
+        expect(renders.slice(2)).toEqual(renders.slice(0, 2));
+      });
+
+      test('returns the page of each query string', async () => {
+        await expectSeparatePages(['/blog', '/blog?page=1', '/blog?page=2']);
+      });
+
+      test('ignores the order of different parameters', async () => {
+        await expectPage('/order?a=1&b=2', 'MISS');
+        await expectPage(
+          '/order?b=2&a=1',
+          'HIT',
+          {},
+          contentOf('/order?a=1&b=2'),
+        );
+      });
+
+      test('keeps the order of repeated parameters', async () => {
+        await expectSeparatePages(['/tags?tag=a&tag=b', '/tags?tag=b&tag=a']);
+      });
+
+      test('separates an encoded question mark from a query', async () => {
+        await expectSeparatePages([
+          '/question?page=2',
+          '/question%3Fpage=2',
+          '/_image?href=question.png',
+          '/_image%3Fhref=question.png',
+        ]);
+      });
+
+      test('treats a path that only starts like the image route as a page', async () => {
+        await expectSeparatePages([
+          '/_images?page=1',
+          '/_images?page=2',
+          '/_image/a?page=1',
+          '/_image/a?page=2',
+        ]);
+      });
     });
 
-    test('ignores parameters that do not change the image', async () => {
-      const path = '/_image?href=photo.png&w=100';
-      await expectPage(path, 'MISS');
-      await expectPage(`${path}&utm_source=mail`, 'HIT', {}, path);
-      await expectPage('/_image?href=photo.png&w=200', 'MISS');
+    describe('expire', () => {
+      test('removes the path for every host and query', async () => {
+        const hosts = [HOST, 'other.example'];
+        const paths = ['/news', '/news?page=1'];
+
+        for (const host of hosts) {
+          for (const path of [...paths, '/news/post']) {
+            await expectPage(path, 'MISS', { host });
+            await expectPage(path, 'HIT', { host });
+          }
+        }
+
+        expect((await request('/expire?path=/news')).status).toBe(200);
+
+        for (const host of hosts) {
+          for (const path of paths) await expectPage(path, 'MISS', { host });
+          await expectPage('/news/post', 'HIT', { host });
+        }
+      });
+    });
+  });
+
+  describe('cached image', () => {
+    describe('request', () => {
+      test('renders once for all hosts', async () => {
+        const path = '/_image?href=shared.png';
+
+        await expectPage(path, 'MISS', { host: 'evil.example' });
+        await expectPage(path, 'HIT');
+      });
+
+      test('renders per host when the endpoint depends on it', async () => {
+        const path = '/_image?href=separate.png';
+        const hosts = ['evil.example', HOST];
+
+        for (const status of ['MISS', 'HIT'] as const) {
+          for (const host of hosts) {
+            await expectPage(path, status, { host, server: separateImages });
+          }
+        }
+      });
+
+      test('ignores parameters that do not change the image', async () => {
+        const path = '/_image?href=photo.png&w=100';
+        await expectPage(path, 'MISS');
+        await expectPage(`${path}&utm_source=mail`, 'HIT', {}, path);
+        await expectPage('/_image?href=photo.png&w=200', 'MISS');
+      });
     });
   });
 });

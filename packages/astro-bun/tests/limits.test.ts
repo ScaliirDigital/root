@@ -256,100 +256,108 @@ afterAll(async () => {
 });
 
 describe('Server', () => {
-  describe('receive body', () => {
-    test('passes a body within the limit on unchanged', async () => {
-      const body = 'ab'.repeat(BODY_SIZE / 2);
+  describe('body', () => {
+    describe('receive', () => {
+      test('passes a body within the limit on unchanged', async () => {
+        const body = 'ab'.repeat(BODY_SIZE / 2);
 
-      for (const site of ['default', 'limited', 'proxied'] as const) {
-        for (const framing of FRAMINGS) {
-          const response = await send(site, '/body', body, framing);
+        for (const site of ['default', 'limited', 'proxied'] as const) {
+          for (const framing of FRAMINGS) {
+            const response = await send(site, '/body', body, framing);
 
-          expect(response.status, `${site} ${framing}`).toBe(200);
-          expect(await response.text(), `${site} ${framing}`).toBe(body);
+            expect(response.status, `${site} ${framing}`).toBe(200);
+            expect(await response.text(), `${site} ${framing}`).toBe(body);
+          }
         }
-      }
-    });
+      });
 
-    test('rejects a larger body and keeps running', async () => {
-      const body = 'a'.repeat(BODY_SIZE + 1);
+      test('rejects a larger body and keeps running', async () => {
+        const body = 'a'.repeat(BODY_SIZE + 1);
 
-      for (const site of ['limited', 'proxied'] as const) {
-        for (const framing of FRAMINGS) {
-          const rejected = await send(site, '/body', body, framing);
-          expect(rejected.status, `${site} ${framing}`).toBe(413);
+        for (const site of ['limited', 'proxied'] as const) {
+          for (const framing of FRAMINGS) {
+            const rejected = await send(site, '/body', body, framing);
+            expect(rejected.status, `${site} ${framing}`).toBe(413);
 
-          const next = await send(site, '/body', 'next', framing);
-          expect(await next.text(), `${site} ${framing}`).toBe('next');
+            const next = await send(site, '/body', 'next', framing);
+            expect(await next.text(), `${site} ${framing}`).toBe('next');
+          }
         }
-      }
-    });
+      });
 
-    test('accepts up to 128 MiB by default', async () => {
-      expect(await announceBody('default', DEFAULT_BODY_SIZE)).toBe('200');
-      expect(await announceBody('default', DEFAULT_BODY_SIZE + 1)).toBe('413');
-    });
+      test('accepts up to 128 MiB by default', async () => {
+        expect(await announceBody('default', DEFAULT_BODY_SIZE)).toBe('200');
+        expect(await announceBody('default', DEFAULT_BODY_SIZE + 1)).toBe(
+          '413',
+        );
+      });
 
-    test('rejects an unread body only with a known length', async () => {
-      const body = 'a'.repeat(BODY_SIZE + 1);
+      test('rejects an unread body only with a known length', async () => {
+        const body = 'a'.repeat(BODY_SIZE + 1);
 
-      const known = await send('limited', '/unread', body, 'known length');
-      const chunked = await send('limited', '/unread', body, 'chunked');
+        const known = await send('limited', '/unread', body, 'known length');
+        const chunked = await send('limited', '/unread', body, 'chunked');
 
-      expect(known.status).toBe(413);
-      expect(chunked.status).toBe(200);
-    });
-  });
-
-  describe('call action', () => {
-    test('applies the smaller of both limits', async () => {
-      // The smaller limit is the one of Astro in the first site and the one of
-      // the adapter in the second. Only Astro describes the error in JSON.
-      const cases = [
-        ['limited', SMALLER_ACTION_SIZE, 'application/json'],
-        ['proxied', BODY_SIZE, null],
-      ] as const;
-
-      for (const [site, limit, contentType] of cases) {
-        for (const framing of FRAMINGS) {
-          const message = `${site} ${framing}`;
-          // The quotes of the JSON string count too.
-          const path = '/_actions/measure';
-          const largest = JSON.stringify('a'.repeat(limit - 2));
-          const larger = JSON.stringify('a'.repeat(limit - 1));
-
-          const accepted = await send(site, path, largest, framing);
-          expect(accepted.status, message).toBe(200);
-
-          const rejected = await send(site, path, larger, framing);
-          expect(rejected.status, message).toBe(413);
-          expect(rejected.headers.get('Content-Type'), message).toBe(
-            contentType,
-          );
-        }
-      }
+        expect(known.status).toBe(413);
+        expect(chunked.status).toBe(200);
+      });
     });
   });
 
-  describe('wait for page', () => {
-    test(
-      'closes the connection only after the timeout',
-      async () => {
-        const [closed, open] = await Promise.all([
-          readPages(['limited', 'proxied']),
-          readPages(['default', 'patient', 'endless']),
-        ]);
+  describe('action', () => {
+    describe('call', () => {
+      test('applies the smaller of both limits', async () => {
+        // The smaller limit is the one of Astro in the first site and the one of
+        // the adapter in the second. Only Astro describes the error in JSON.
+        const cases = [
+          ['limited', SMALLER_ACTION_SIZE, 'application/json'],
+          ['proxied', BODY_SIZE, null],
+        ] as const;
 
-        for (const { site, slow, stream } of closed) {
-          expect(slow, site).toEqual({ text: '', complete: false });
-          expect(stream, site).toEqual({ text: 'first ', complete: false });
+        for (const [site, limit, contentType] of cases) {
+          for (const framing of FRAMINGS) {
+            const message = `${site} ${framing}`;
+            // The quotes of the JSON string count too.
+            const path = '/_actions/measure';
+            const largest = JSON.stringify('a'.repeat(limit - 2));
+            const larger = JSON.stringify('a'.repeat(limit - 1));
+
+            const accepted = await send(site, path, largest, framing);
+            expect(accepted.status, message).toBe(200);
+
+            const rejected = await send(site, path, larger, framing);
+            expect(rejected.status, message).toBe(413);
+            expect(rejected.headers.get('Content-Type'), message).toBe(
+              contentType,
+            );
+          }
         }
-        const page = { text: 'first second', complete: true };
-        for (const { site, slow, stream } of open) {
-          expect(slow, site).toEqual(page);
-          expect(stream, site).toEqual(page);
-        }
-      },
-      PAUSE_TEST_TIMEOUT,
-    );
+      });
+    });
+  });
+
+  describe('page', () => {
+    describe('wait for', () => {
+      test(
+        'closes the connection only after the timeout',
+        async () => {
+          const [closed, open] = await Promise.all([
+            readPages(['limited', 'proxied']),
+            readPages(['default', 'patient', 'endless']),
+          ]);
+
+          for (const { site, slow, stream } of closed) {
+            expect(slow, site).toEqual({ text: '', complete: false });
+            expect(stream, site).toEqual({ text: 'first ', complete: false });
+          }
+          const page = { text: 'first second', complete: true };
+          for (const { site, slow, stream } of open) {
+            expect(slow, site).toEqual(page);
+            expect(stream, site).toEqual(page);
+          }
+        },
+        PAUSE_TEST_TIMEOUT,
+      );
+    });
   });
 });
