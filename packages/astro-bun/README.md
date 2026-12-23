@@ -27,7 +27,7 @@ bun add @scale.digital/astro-bun
 
 Requirements:
 
-- Astro `^7.5.3`
+- Astro `^7.0.0`
 - Bun `>=1.4.5`
 
 Astro itself uses Node tooling at build time. Node `>=22.23.4` is required for `astro build`. The runtime is Bun-only.

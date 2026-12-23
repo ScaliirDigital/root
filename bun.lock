@@ -17,7 +17,7 @@
         "typescript": "7.1.2",
       },
       "peerDependencies": {
-        "astro": "^7.5.3",
+        "astro": "^7.0.0",
       },
     },
   },
