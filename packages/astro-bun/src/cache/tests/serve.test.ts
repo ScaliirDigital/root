@@ -310,6 +310,34 @@ describe('Cache', () => {
       expect(origin).toHaveBeenCalledTimes(2);
     });
 
+    test('never stores a response that sets a cookie', async () => {
+      let renders = 0;
+      const origin = mock(async () => {
+        const visitor = String(++renders);
+        return new Response(visitor, {
+          headers: {
+            'Cache-Control': 's-maxage=60',
+            'Set-Cookie': `visitor=${visitor}`,
+          },
+        });
+      });
+      const { server } = makeServer(origin);
+      const load = async () => {
+        const response = await server(req('/page'), '/page');
+        const [cookie] = response.headers.getSetCookie();
+        return [cookie, await response.text()];
+      };
+
+      const concurrent = await Promise.all([load(), load()]);
+      const later = await load();
+
+      expect([...concurrent, later]).toEqual([
+        ['visitor=1', '1'],
+        ['visitor=2', '2'],
+        ['visitor=3', '3'],
+      ]);
+    });
+
     test('renders again after a failed render', async () => {
       let n = 0;
       const origin = mock(async (_r: Request) => {
