@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,25 +55,31 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-test('fetches a remote commit without changing local branches or files', () => {
-  const next = nextCommit(initialSha, 'chore(document): release 0.1.1');
+describe('Remote', () => {
+  describe('branch', () => {
+    describe('fetch', () => {
+      test('retrieves a remote commit without changing local branches or files', () => {
+        const next = nextCommit(initialSha, 'chore(document): release 0.1.1');
 
-  g('push', remote, `${next}:${ref}`);
+        g('push', remote, `${next}:${ref}`);
 
-  const state = readRemoteBranch(root, remote, branch);
-  const before = {
-    head: g('rev-parse', 'HEAD'),
-    refs: g('show-ref'),
-    status: g('status', '--porcelain'),
-  };
+        const state = readRemoteBranch(root, remote, branch);
+        const before = {
+          head: g('rev-parse', 'HEAD'),
+          refs: g('show-ref'),
+          status: g('status', '--porcelain'),
+        };
 
-  fetchRemoteBranch(root, state);
+        fetchRemoteBranch(root, state);
 
-  expect({
-    head: g('rev-parse', 'HEAD'),
-    refs: g('show-ref'),
-    status: g('status', '--porcelain'),
-  }).toEqual(before);
+        expect({
+          head: g('rev-parse', 'HEAD'),
+          refs: g('show-ref'),
+          status: g('status', '--porcelain'),
+        }).toEqual(before);
 
-  expect(g('rev-parse', `${next}^{commit}`)).toBe(next);
+        expect(g('rev-parse', `${next}^{commit}`)).toBe(next);
+      });
+    });
+  });
 });

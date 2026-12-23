@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -61,184 +61,200 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-test('Cargo updates its lockfile without changing the working tree', async () => {
-  const manifest = [
-    '[package]',
-    'name = "document"',
-    'version = "0.1.0"',
-    'edition = "2021"',
-    '',
-  ].join('\n');
+describe('Lockfile', () => {
+  describe('Cargo lockfile', () => {
+    describe('update', () => {
+      test('proposes the new version without changing the working tree', async () => {
+        const manifest = [
+          '[package]',
+          'name = "document"',
+          'version = "0.1.0"',
+          'edition = "2021"',
+          '',
+        ].join('\n');
 
-  await write('packages/document/Cargo.toml', manifest);
-  await write('packages/document/src/main.rs', 'fn main() {}\n');
+        await write('packages/document/Cargo.toml', manifest);
+        await write('packages/document/src/main.rs', 'fn main() {}\n');
 
-  run([
-    'cargo',
-    'metadata',
-    '--offline',
-    '--format-version',
-    '1',
-    '--manifest-path',
-    join(root, 'packages/document/Cargo.toml'),
-  ]);
+        run([
+          'cargo',
+          'metadata',
+          '--offline',
+          '--format-version',
+          '1',
+          '--manifest-path',
+          join(root, 'packages/document/Cargo.toml'),
+        ]);
 
-  const path = 'packages/document/Cargo.lock';
-  const before = await Bun.file(join(root, path)).text();
-  const head = commitFixture();
+        const path = 'packages/document/Cargo.lock';
+        const before = await Bun.file(join(root, path)).text();
+        const head = commitFixture();
 
-  // Auch bereits vorhandene lokale Änderungen müssen erhalten bleiben.
-  await write('local.txt', 'Keep this file\n');
+        // Auch bereits vorhandene lokale Änderungen müssen erhalten bleiben.
+        await write('local.txt', 'Keep this file\n');
 
-  const status = git({ cwd: root }, 'status', '--porcelain');
+        const status = git({ cwd: root }, 'status', '--porcelain');
 
-  const pkg = validatePackage('document', {
-    language: 'rust',
-    targets: ['cargo'],
+        const pkg = validatePackage('document', {
+          language: 'rust',
+          targets: ['cargo'],
+        });
+
+        const change = await planLockfile(
+          root,
+          head,
+          pkg,
+          bumpManifest(manifest, 'Cargo.toml', '0.1.0', '0.1.1'),
+        );
+
+        if (!change) throw new Error('Expected a Cargo.lock change');
+
+        expect(change.path).toBe(path);
+        expect(change.before).toBe(before);
+        expect(change.after).toContain('version = "0.1.1"');
+
+        expect(await Bun.file(join(root, path)).text()).toBe(before);
+        expect(
+          await Bun.file(join(root, 'packages/document/Cargo.toml')).text(),
+        ).toBe(manifest);
+
+        expect(git({ cwd: root }, 'status', '--porcelain')).toBe(status);
+        expect(await Bun.file(join(root, 'local.txt')).text()).toBe(
+          'Keep this file\n',
+        );
+
+        // Die vorgeschlagenen Dateien müssen gemeinsam --locked akzeptieren.
+        await write(
+          'packages/document/Cargo.toml',
+          bumpManifest(manifest, 'Cargo.toml', '0.1.0', '0.1.1'),
+        );
+        await write(path, change.after);
+
+        run([
+          'cargo',
+          'metadata',
+          '--offline',
+          '--locked',
+          '--format-version',
+          '1',
+          '--manifest-path',
+          join(root, 'packages/document/Cargo.toml'),
+        ]);
+      }, 30_000);
+    });
   });
 
-  const change = await planLockfile(
-    root,
-    head,
-    pkg,
-    bumpManifest(manifest, 'Cargo.toml', '0.1.0', '0.1.1'),
-  );
+  describe('Bun lockfile', () => {
+    describe('update', () => {
+      for (const workspace of [true, false]) {
+        test(`keeps the ${workspace ? 'workspace' : 'package'} lockfile valid for the new version`, async () => {
+          const packagePath = 'packages/adapter';
+          const manifest = `${JSON.stringify(
+            {
+              name: '@example/adapter',
+              version: '0.1.0',
+              dependencies: {
+                '@example/dependency': 'file:./dependency',
+              },
+            },
+            null,
+            2,
+          )}\n`;
 
-  if (!change) throw new Error('Expected a Cargo.lock change');
+          await write(
+            `${packagePath}/dependency/package.json`,
+            `${JSON.stringify(
+              {
+                name: '@example/dependency',
+                version: '1.0.0',
+              },
+              null,
+              2,
+            )}\n`,
+          );
 
-  expect(change.path).toBe(path);
-  expect(change.before).toBe(before);
-  expect(change.after).toContain('version = "0.1.1"');
+          if (workspace) {
+            await write(
+              'package.json',
+              `${JSON.stringify(
+                {
+                  name: '@example/root',
+                  private: true,
+                  workspaces: ['packages/adapter'],
+                },
+                null,
+                2,
+              )}\n`,
+            );
+          }
 
-  expect(await Bun.file(join(root, path)).text()).toBe(before);
-  expect(
-    await Bun.file(join(root, 'packages/document/Cargo.toml')).text(),
-  ).toBe(manifest);
+          await write(`${packagePath}/package.json`, manifest);
 
-  expect(git({ cwd: root }, 'status', '--porcelain')).toBe(status);
-  expect(await Bun.file(join(root, 'local.txt')).text()).toBe(
-    'Keep this file\n',
-  );
+          const installRoot = workspace ? root : join(root, packagePath);
 
-  // Die vorgeschlagenen Dateien müssen gemeinsam --locked akzeptieren.
-  await write(
-    'packages/document/Cargo.toml',
-    bumpManifest(manifest, 'Cargo.toml', '0.1.0', '0.1.1'),
-  );
-  await write(path, change.after);
+          run(
+            [
+              process.execPath,
+              'install',
+              '--lockfile-only',
+              '--ignore-scripts',
+            ],
+            installRoot,
+          );
 
-  run([
-    'cargo',
-    'metadata',
-    '--offline',
-    '--locked',
-    '--format-version',
-    '1',
-    '--manifest-path',
-    join(root, 'packages/document/Cargo.toml'),
-  ]);
-}, 30_000);
+          const path = workspace ? 'bun.lock' : `${packagePath}/bun.lock`;
+          const before = await Bun.file(join(root, path)).text();
+          const head = commitFixture();
+          const status = git({ cwd: root }, 'status', '--porcelain');
 
-for (const workspace of [true, false]) {
-  test(`Bun updates the ${workspace ? 'workspace' : 'package'} lockfile`, async () => {
-    const packagePath = 'packages/adapter';
-    const manifest = `${JSON.stringify(
-      {
-        name: '@example/adapter',
-        version: '0.1.0',
-        dependencies: {
-          '@example/dependency': 'file:./dependency',
-        },
-      },
-      null,
-      2,
-    )}\n`;
+          const pkg = validatePackage('adapter', {
+            language: 'typescript',
+            targets: ['npm'],
+          });
 
-    await write(
-      `${packagePath}/dependency/package.json`,
-      `${JSON.stringify(
-        {
-          name: '@example/dependency',
-          version: '1.0.0',
-        },
-        null,
-        2,
-      )}\n`,
-    );
+          const manifestAfter = bumpManifest(
+            manifest,
+            'package.json',
+            '0.1.0',
+            '0.1.1',
+          );
 
-    if (workspace) {
-      await write(
-        'package.json',
-        `${JSON.stringify(
-          {
-            name: '@example/root',
-            private: true,
-            workspaces: ['packages/adapter'],
-          },
-          null,
-          2,
-        )}\n`,
-      );
-    }
+          const change = await planLockfile(root, head, pkg, manifestAfter);
 
-    await write(`${packagePath}/package.json`, manifest);
+          if (workspace) {
+            if (!change)
+              throw new Error('Expected a workspace bun.lock change');
 
-    const installRoot = workspace ? root : join(root, packagePath);
+            expect(change.path).toBe(path);
+            expect(change.before).toBe(before);
+            expect(change.after).toContain('0.1.1');
+          } else {
+            expect(change).toBeNull();
+          }
 
-    run(
-      [process.execPath, 'install', '--lockfile-only', '--ignore-scripts'],
-      installRoot,
-    );
+          expect(await Bun.file(join(root, path)).text()).toBe(before);
 
-    const path = workspace ? 'bun.lock' : `${packagePath}/bun.lock`;
-    const before = await Bun.file(join(root, path)).text();
-    const head = commitFixture();
-    const status = git({ cwd: root }, 'status', '--porcelain');
+          expect(
+            await Bun.file(join(root, packagePath, 'package.json')).text(),
+          ).toBe(manifest);
 
-    const pkg = validatePackage('adapter', {
-      language: 'typescript',
-      targets: ['npm'],
+          expect(git({ cwd: root }, 'status', '--porcelain')).toBe(status);
+
+          await write(`${packagePath}/package.json`, manifestAfter);
+          await write(path, change?.after ?? before);
+
+          run(
+            [
+              process.execPath,
+              'install',
+              '--lockfile-only',
+              '--ignore-scripts',
+              '--frozen-lockfile',
+            ],
+            installRoot,
+          );
+        }, 30_000);
+      }
     });
-
-    const manifestAfter = bumpManifest(
-      manifest,
-      'package.json',
-      '0.1.0',
-      '0.1.1',
-    );
-
-    const change = await planLockfile(root, head, pkg, manifestAfter);
-
-    if (workspace) {
-      if (!change) throw new Error('Expected a workspace bun.lock change');
-
-      expect(change.path).toBe(path);
-      expect(change.before).toBe(before);
-      expect(change.after).toContain('0.1.1');
-    } else {
-      expect(change).toBeNull();
-    }
-
-    expect(await Bun.file(join(root, path)).text()).toBe(before);
-
-    expect(await Bun.file(join(root, packagePath, 'package.json')).text()).toBe(
-      manifest,
-    );
-
-    expect(git({ cwd: root }, 'status', '--porcelain')).toBe(status);
-
-    await write(`${packagePath}/package.json`, manifestAfter);
-    await write(path, change?.after ?? before);
-
-    run(
-      [
-        process.execPath,
-        'install',
-        '--lockfile-only',
-        '--ignore-scripts',
-        '--frozen-lockfile',
-      ],
-      installRoot,
-    );
-  }, 30_000);
-}
+  });
+});

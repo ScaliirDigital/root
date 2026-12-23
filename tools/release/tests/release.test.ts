@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -117,147 +117,165 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-for (const mode of ['merge', 'squash'] as const) {
-  test(`detects a release after a ${mode} merge`, async () => {
-    await mergeRelease(mode);
+describe('Release', () => {
+  describe('merged release', () => {
+    describe('detect', () => {
+      for (const mode of ['merge', 'squash'] as const) {
+        test(`returns the release after a ${mode} commit`, async () => {
+          await mergeRelease(mode);
 
-    const sha = g('rev-parse', 'HEAD');
+          const sha = g('rev-parse', 'HEAD');
 
-    const releases = await detectReleases(root, repository, async () => [
-      pull(),
-    ]);
+          const releases = await detectReleases(root, repository, async () => [
+            pull(),
+          ]);
 
-    expect(releases).toEqual([
-      {
-        package: 'document',
-        path: 'packages/document',
-        version: '0.1.1',
-        tag: 'document-v0.1.1',
-        sha,
-        pullRequest: 42,
-        notes,
-        targets: ['cargo', 'binary'],
-        containers: ['ghcr', 'dockerhub'],
-      },
-    ]);
+          expect(releases).toEqual([
+            {
+              package: 'document',
+              path: 'packages/document',
+              version: '0.1.1',
+              tag: 'document-v0.1.1',
+              sha,
+              pullRequest: 42,
+              notes,
+              targets: ['cargo', 'binary'],
+              containers: ['ghcr', 'dockerhub'],
+            },
+          ]);
+        });
+      }
+
+      test('ignores a commit without an associated release PR', async () => {
+        expect(await detectReleases(root, repository, async () => [])).toEqual(
+          [],
+        );
+      });
+
+      test('ignores ordinary PRs and mismatched release metadata', async () => {
+        await mergeRelease('squash');
+
+        const candidates = [
+          pull({ body: 'An ordinary PR' }),
+          pull({ merged_at: null }),
+          pull({ merge_commit_sha: 'a'.repeat(40) }),
+          pull({
+            head: {
+              ref: 'feature/document',
+              repo: { full_name: repository },
+            },
+          }),
+          pull({
+            head: {
+              ref: 'release/document',
+              repo: { full_name: 'another/root' },
+            },
+          }),
+          pull({
+            base: {
+              ref: 'develop',
+              repo: { full_name: repository },
+            },
+          }),
+        ];
+
+        expect(
+          await detectReleases(root, repository, async () => candidates),
+        ).toEqual([]);
+      });
+
+      test('rejects ambiguous matching release PRs', async () => {
+        await mergeRelease('squash');
+
+        await expect(
+          detectReleases(root, repository, async () => [
+            pull(),
+            pull({ number: 43 }),
+          ]),
+        ).rejects.toThrow('multiple matching');
+      });
+
+      test('rejects a release without a version bump', async () => {
+        await mergeRelease('squash', '0.1.0');
+
+        await expect(
+          detectReleases(root, repository, async () => [pull()]),
+        ).rejects.toThrow('invalid release version transition');
+      });
+
+      test('rejects a release without a committed changelog', async () => {
+        await mergeRelease('squash', '0.1.1', false);
+
+        await expect(
+          detectReleases(root, repository, async () => [pull()]),
+        ).rejects.toThrow('missing committed changelog');
+      });
+
+      test('returns the same release again after its tag exists', async () => {
+        await mergeRelease('squash');
+
+        const before = await detectReleases(root, repository, async () => [
+          pull(),
+        ]);
+
+        g('tag', 'document-v0.1.1');
+
+        const refs = g('show-ref');
+
+        const repeated = await detectReleases(root, repository, async () => [
+          pull(),
+        ]);
+
+        expect(repeated).toEqual(before);
+        expect(g('show-ref')).toBe(refs);
+        expect(g('status', '--porcelain')).toBe('');
+      });
+
+      test('reads the committed manifest instead of local edits', async () => {
+        await mergeRelease('squash');
+
+        await write(
+          'packages/document/Cargo.toml',
+          '[package]\nname = "document"\nversion = "9.9.9"\n',
+        );
+
+        const releases = await detectReleases(root, repository, async () => [
+          pull(),
+        ]);
+
+        expect(releases[0]?.version).toBe('0.1.1');
+      });
+
+      test('propagates GitHub errors', async () => {
+        await expect(
+          detectReleases(root, repository, async () => {
+            throw new Error('API unavailable');
+          }),
+        ).rejects.toThrow('API unavailable');
+      });
+    });
   });
-}
 
-test('ignores a commit without an associated release PR', async () => {
-  expect(await detectReleases(root, repository, async () => [])).toEqual([]);
-});
+  describe('changelog section', () => {
+    describe('extract', () => {
+      test('returns only the selected release notes', () => {
+        expect(
+          releaseNotes(
+            '# Changelog\n\n## 0.1.1\n\nNew notes.\n\n## 0.1.0\n\nOld notes.\n',
+            '0.1.1',
+          ),
+        ).toBe('New notes.\n');
+      });
 
-test('ignores ordinary PRs and mismatched release metadata', async () => {
-  await mergeRelease('squash');
+      test('rejects missing or empty release notes', () => {
+        expect(() => releaseNotes('# Changelog\n', '0.1.1')).toThrow(
+          'Missing changelog section',
+        );
 
-  const candidates = [
-    pull({ body: 'An ordinary PR' }),
-    pull({ merged_at: null }),
-    pull({ merge_commit_sha: 'a'.repeat(40) }),
-    pull({
-      head: {
-        ref: 'feature/document',
-        repo: { full_name: repository },
-      },
-    }),
-    pull({
-      head: {
-        ref: 'release/document',
-        repo: { full_name: 'another/root' },
-      },
-    }),
-    pull({
-      base: {
-        ref: 'develop',
-        repo: { full_name: repository },
-      },
-    }),
-  ];
-
-  expect(
-    await detectReleases(root, repository, async () => candidates),
-  ).toEqual([]);
-});
-
-test('rejects ambiguous matching release PRs', async () => {
-  await mergeRelease('squash');
-
-  await expect(
-    detectReleases(root, repository, async () => [
-      pull(),
-      pull({ number: 43 }),
-    ]),
-  ).rejects.toThrow('multiple matching');
-});
-
-test('rejects a release without a version bump', async () => {
-  await mergeRelease('squash', '0.1.0');
-
-  await expect(
-    detectReleases(root, repository, async () => [pull()]),
-  ).rejects.toThrow('invalid release version transition');
-});
-
-test('rejects a release without a committed changelog', async () => {
-  await mergeRelease('squash', '0.1.1', false);
-
-  await expect(
-    detectReleases(root, repository, async () => [pull()]),
-  ).rejects.toThrow('missing committed changelog');
-});
-
-test('detects the same release again after its tag exists', async () => {
-  await mergeRelease('squash');
-
-  const before = await detectReleases(root, repository, async () => [pull()]);
-
-  g('tag', 'document-v0.1.1');
-
-  const refs = g('show-ref');
-
-  const repeated = await detectReleases(root, repository, async () => [pull()]);
-
-  expect(repeated).toEqual(before);
-  expect(g('show-ref')).toBe(refs);
-  expect(g('status', '--porcelain')).toBe('');
-});
-
-test('reads the committed manifest instead of local edits', async () => {
-  await mergeRelease('squash');
-
-  await write(
-    'packages/document/Cargo.toml',
-    '[package]\nname = "document"\nversion = "9.9.9"\n',
-  );
-
-  const releases = await detectReleases(root, repository, async () => [pull()]);
-
-  expect(releases[0]?.version).toBe('0.1.1');
-});
-
-test('propagates GitHub errors', async () => {
-  await expect(
-    detectReleases(root, repository, async () => {
-      throw new Error('API unavailable');
-    }),
-  ).rejects.toThrow('API unavailable');
-});
-
-test('extracts only the selected release notes', () => {
-  expect(
-    releaseNotes(
-      '# Changelog\n\n## 0.1.1\n\nNew notes.\n\n## 0.1.0\n\nOld notes.\n',
-      '0.1.1',
-    ),
-  ).toBe('New notes.\n');
-});
-
-test('rejects missing or empty release notes', () => {
-  expect(() => releaseNotes('# Changelog\n', '0.1.1')).toThrow(
-    'Missing changelog section',
-  );
-
-  expect(() =>
-    releaseNotes('# Changelog\n\n## 0.1.1\n\n## 0.1.0\n', '0.1.1'),
-  ).toThrow('Empty release notes');
+        expect(() =>
+          releaseNotes('# Changelog\n\n## 0.1.1\n\n## 0.1.0\n', '0.1.1'),
+        ).toThrow('Empty release notes');
+      });
+    });
+  });
 });
