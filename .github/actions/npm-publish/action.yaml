@@ -1,5 +1,5 @@
 name: Publish npm
-description: Install workspace dependencies and publish an npm package
+description: Install workspace dependencies, publish an npm package and wait until it is available
 
 inputs:
   package:
@@ -17,3 +17,46 @@ runs:
       shell: bash
       working-directory: ${{ inputs.package }}
       run: npm publish --access public --provenance
+
+    - name: Wait until package is available
+      shell: bash
+      working-directory: ${{ inputs.package }}
+      run: |
+        set -euo pipefail
+
+        # npm scans a new version before it becomes visible.
+        node --input-type=module <<'JS'
+        import { readFileSync } from 'node:fs';
+        import { setTimeout as sleep } from 'node:timers/promises';
+
+        const { name, version } = JSON.parse(
+          readFileSync('package.json', 'utf8'),
+        );
+        const url =
+          `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
+        const deadline = Date.now() + 30 * 60_000;
+
+        async function isAvailable() {
+          try {
+            const response = await fetch(url, {
+              signal: AbortSignal.timeout(30_000),
+            });
+            if (!response.ok) return false;
+            const published = await response.json();
+            return published.name === name && published.version === version;
+          } catch {
+            return false;
+          }
+        }
+
+        while (!(await isAvailable())) {
+          if (Date.now() > deadline) {
+            throw new Error(
+              `${name}@${version} is not available on npm after 30 minutes`,
+            );
+          }
+          console.log(`Waiting for ${name}@${version}`);
+          await sleep(15_000);
+        }
+        console.log(`${name}@${version} is available`);
+        JS
