@@ -316,291 +316,307 @@ afterAll(async () => {
 });
 
 describe('Server', () => {
-  describe('request home page', () => {
-    test('returns the page at the root', async () => {
-      for (const site of SITES) {
-        await expectPage(await request(site, '/'), PAGES['/'], site.label);
-      }
-    });
-
-    test('follows the trailing slash setting at the base', async () => {
-      for (const site of SITES.filter(({ prefix }) => prefix)) {
-        const targets = {
-          ignore: {},
-          always: { '/docs': '/docs/' },
-          never: { '/docs/': '/docs' },
-        }[site.trailingSlash] as Record<string, string>;
-
-        for (const path of ['/docs', '/docs/']) {
-          const label = `${site.label}: ${path}`;
-          const response = await request(site, path);
-          const target = targets[path];
-
-          if (target) {
-            expect(response.status, label).toBe(301);
-            expect(response.headers.get('Location'), label).toBe(target);
-          } else {
-            await expectPage(response, PAGES['/'], label);
-          }
+  describe('home page', () => {
+    describe('request', () => {
+      test('returns the page at the root', async () => {
+        for (const site of SITES) {
+          await expectPage(await request(site, '/'), PAGES['/'], site.label);
         }
-      }
-    });
-  });
+      });
 
-  describe('request page', () => {
-    test('returns the page or redirects to its preferred URL', async () => {
-      for (const site of SITES) {
-        for (const { url, label, content, target } of pageUrls(site)) {
-          const response = await request(site, url);
+      test('follows the trailing slash setting at the base', async () => {
+        for (const site of SITES.filter(({ prefix }) => prefix)) {
+          const targets = {
+            ignore: {},
+            always: { '/docs': '/docs/' },
+            never: { '/docs/': '/docs' },
+          }[site.trailingSlash] as Record<string, string>;
 
-          if (target) {
-            expect(response.status, label).toBe(301);
-            expect(response.headers.get('Location'), label).toBe(target);
-          } else {
-            await expectPage(response, content, label);
-          }
-        }
-      }
-    });
+          for (const path of ['/docs', '/docs/']) {
+            const label = `${site.label}: ${path}`;
+            const response = await request(site, path);
+            const target = targets[path];
 
-    test('keeps the query and limits the lifetime of a redirect', async () => {
-      const query = '?a=1&b=%2F&c=//evil.example';
-      for (const site of SITES) {
-        for (const { url, label, target } of pageUrls(site)) {
-          if (!target) continue;
-          for (const method of ['GET', 'HEAD']) {
-            const response = await request(site, `${url}${query}`, { method });
-
-            expect(response.status, label).toBe(301);
-            expect(response.headers.get('Location'), label).toBe(
-              `${target}${query}`,
-            );
-            expect(response.headers.get('Cache-Control'), label).toBe(
-              'public, max-age=86400, must-revalidate',
-            );
-          }
-        }
-      }
-    });
-
-    test('supports headers, revalidation and compression', async () => {
-      const decompressors = { br: brotliDecompressSync, gzip: gunzipSync };
-      for (const site of SITES) {
-        for (const { url, label, content, target } of pageUrls(site)) {
-          if (target) continue;
-          const head = await request(site, url, { method: 'HEAD' });
-          await expectPage(head, '', label);
-
-          const tag = head.headers.get('ETag') ?? '';
-          const revalidation = await request(site, url, {
-            headers: { 'If-None-Match': tag },
-          });
-          expect(revalidation.status, label).toBe(304);
-          expect(
-            revalidation.headers.get('Content-Security-Policy'),
-            label,
-          ).toBe(POLICY);
-
-          for (const [encoding, decompress] of Object.entries(decompressors)) {
-            const response = await request(site, url, {
-              headers: { 'Accept-Encoding': encoding },
-            });
-            expect(response.headers.get('Content-Encoding'), label).toBe(
-              encoding,
-            );
-            expect(
-              decompress(await response.arrayBuffer()).toString(),
-              label,
-            ).toBe(content);
-          }
-        }
-      }
-    });
-
-    test('never redirects to another host', async () => {
-      const paths = [
-        '//evil.example',
-        '//evil.example/',
-        '//about/',
-        '//about',
-        '//demo',
-      ];
-      for (const site of SITES) {
-        for (const path of site.prefixes.flatMap((prefix) =>
-          paths.map((path) => `${prefix}${path}`),
-        )) {
-          const response = await requestRaw(site, path);
-          const target = response.match(/^location: (.*)\r$/im)?.[1] ?? '/';
-
-          expect(
-            new URL(target, 'http://site.example').host,
-            `${site.label}: ${path}`,
-          ).toBe('site.example');
-        }
-      }
-    });
-  });
-
-  describe('request file', () => {
-    test('returns the file below the base and without it', async () => {
-      const files = [
-        ['/_astro/app.css', STYLES, 'public, max-age=31536000, immutable'],
-        ['/robots.txt', ROBOTS, 'public, max-age=86400, must-revalidate'],
-        ['/data', ENDPOINT, 'public, max-age=86400, must-revalidate'],
-        ['/report.html', REPORT, 'public, max-age=86400, must-revalidate'],
-        ['/report', REPORT, 'public, max-age=86400, must-revalidate'],
-        ['/public.html', PUBLIC_HTML, 'public, max-age=86400, must-revalidate'],
-        ['/public', PUBLIC_HTML, 'public, max-age=86400, must-revalidate'],
-        ['/demo/', DEMO, 'public, max-age=86400, must-revalidate'],
-        ['/demo/index.html', DEMO, 'public, max-age=86400, must-revalidate'],
-      ] as const;
-
-      for (const site of SITES) {
-        for (const prefix of site.prefixes) {
-          for (const [path, content, cacheControl] of files) {
-            const label = `${site.label}: ${prefix}${path}`;
-            const response = await request(site, `${prefix}${path}`);
-
-            expect(response.status, label).toBe(200);
-            expect(response.headers.get('Cache-Control'), label).toBe(
-              cacheControl,
-            );
-            expect(await response.text(), label).toBe(content);
-          }
-        }
-      }
-    });
-
-    test('redirects a folder to its URL with a slash', async () => {
-      const query = '?a=1&b=%2F&c=//evil.example';
-      for (const site of SITES) {
-        for (const prefix of site.prefixes) {
-          for (const method of ['GET', 'HEAD']) {
-            const label = `${site.label}: ${method} ${prefix}/demo`;
-            const response = await request(site, `${prefix}/demo${query}`, {
-              method,
-            });
-
-            expect(response.status, label).toBe(301);
-            expect(response.headers.get('Location'), label).toBe(
-              `${site.prefix}/demo/${query}`,
-            );
-            expect(response.headers.get('Cache-Control'), label).toBe(
-              'public, max-age=86400, must-revalidate',
-            );
-          }
-        }
-      }
-    });
-
-    test('does not return the file with a trailing slash', async () => {
-      const files = [
-        ['/robots.txt/', ROBOTS],
-        ['/report/', REPORT],
-        ['/report.html/', REPORT],
-        ['/public/', PUBLIC_HTML],
-      ] as const;
-      for (const site of SITES) {
-        for (const prefix of site.prefixes) {
-          for (const [path, content] of files) {
-            const label = `${site.label}: ${prefix}${path}`;
-            const response = await request(site, `${prefix}${path}`);
-
-            // For `never`, Astro removes the slash of any path.
-            expect(response.status, label).toBe(
-              site.trailingSlash === 'never' ? 301 : 404,
-            );
-            expect(await response.text(), label).not.toBe(content);
-          }
-        }
-      }
-    });
-
-    test('returns an endpoint under the URL that Astro prefers', async () => {
-      for (const site of SITES) {
-        if (site.trailingSlash !== 'always') continue;
-        for (const prefix of site.prefixes) {
-          for (const path of ['/data/', '/report.v1-beta/']) {
-            const label = `${site.label}: ${prefix}${path}`;
-            const response = await request(site, `${prefix}${path}`);
-
-            expect(response.status, label).toBe(200);
-            expect(await response.text(), label).toBe(ENDPOINT);
-          }
-        }
-      }
-    });
-
-    test('keeps outside files out of reach', async () => {
-      const paths = [
-        '/link.txt',
-        '/link.txt/',
-        '/..%2f..%2f..%2fsecret.txt',
-        '/..%2f..%2f..%2fsecret.txt/',
-        '/%2e%2e%2f%2e%2e%2f%2e%2e%2fsecret.txt',
-      ];
-      for (const site of SITES) {
-        for (const prefix of site.prefixes) {
-          for (const path of paths) {
-            const label = `${site.label}: ${prefix}${path}`;
-            const response = await request(site, `${prefix}${path}`);
-
-            expect(response.status, label).not.toBe(200);
-            expect(await response.text(), label).not.toContain(SECRET);
-          }
-        }
-      }
-    });
-  });
-
-  describe('request other path', () => {
-    test('returns the error page for an unknown path', async () => {
-      for (const site of SITES) {
-        const paths = [
-          ...site.prefixes.map((prefix) => `${prefix}/unknown`),
-          // The page `/tags/index` does not stand for its folder.
-          ...site.prefixes.map((prefix) => `${prefix}/tags`),
-          '/docs-old/unknown',
-          '/docs-old',
-        ];
-        for (const path of paths) {
-          for (const slash of ['', '/']) {
-            const url = `${path}${slash}`;
-            if (isPreferred(site, slash)) {
-              await expectNotFound(site, url);
-              continue;
+            if (target) {
+              expect(response.status, label).toBe(301);
+              expect(response.headers.get('Location'), label).toBe(target);
+            } else {
+              await expectPage(response, PAGES['/'], label);
             }
-            // Astro redirects to the preferred form before it looks for a route.
-            const label = `${site.label}: ${url}`;
-            const response = await request(site, url);
-            const target = response.headers.get('Location') ?? '';
-            expect(response.status, label).toBe(301);
-            expect(target, label).toBe(`${path}${slash ? '' : '/'}`);
-            await expectNotFound(site, target, label);
           }
         }
-      }
+      });
     });
+  });
 
-    test('leaves error pages below the base to Astro', async () => {
-      for (const site of SITES) {
-        const direct = await request(site, '/404');
-        expect(direct.status, site.label).toBe(200);
+  describe('page', () => {
+    describe('request', () => {
+      test('returns the page or redirects to its preferred URL', async () => {
+        for (const site of SITES) {
+          for (const { url, label, content, target } of pageUrls(site)) {
+            const response = await request(site, url);
 
-        if (site.prefix) await expectNotFound(site, '/docs/404.html');
-      }
-    });
-
-    test('renders an on-demand page', async () => {
-      for (const site of SITES) {
-        const slash = site.trailingSlash === 'always' ? '/' : '';
-        for (const prefix of site.prefixes) {
-          const response = await request(site, `${prefix}/live${slash}`);
-
-          expect(response.headers.get('x-astro-cache')).toBe('BYPASS');
-          expect(await response.text(), site.label).toBe(ON_DEMAND);
+            if (target) {
+              expect(response.status, label).toBe(301);
+              expect(response.headers.get('Location'), label).toBe(target);
+            } else {
+              await expectPage(response, content, label);
+            }
+          }
         }
-      }
+      });
+
+      test('keeps the query and limits the lifetime of a redirect', async () => {
+        const query = '?a=1&b=%2F&c=//evil.example';
+        for (const site of SITES) {
+          for (const { url, label, target } of pageUrls(site)) {
+            if (!target) continue;
+            for (const method of ['GET', 'HEAD']) {
+              const response = await request(site, `${url}${query}`, {
+                method,
+              });
+
+              expect(response.status, label).toBe(301);
+              expect(response.headers.get('Location'), label).toBe(
+                `${target}${query}`,
+              );
+              expect(response.headers.get('Cache-Control'), label).toBe(
+                'public, max-age=86400, must-revalidate',
+              );
+            }
+          }
+        }
+      });
+
+      test('supports headers, revalidation and compression', async () => {
+        const decompressors = { br: brotliDecompressSync, gzip: gunzipSync };
+        for (const site of SITES) {
+          for (const { url, label, content, target } of pageUrls(site)) {
+            if (target) continue;
+            const head = await request(site, url, { method: 'HEAD' });
+            await expectPage(head, '', label);
+
+            const tag = head.headers.get('ETag') ?? '';
+            const revalidation = await request(site, url, {
+              headers: { 'If-None-Match': tag },
+            });
+            expect(revalidation.status, label).toBe(304);
+            expect(
+              revalidation.headers.get('Content-Security-Policy'),
+              label,
+            ).toBe(POLICY);
+
+            for (const [encoding, decompress] of Object.entries(
+              decompressors,
+            )) {
+              const response = await request(site, url, {
+                headers: { 'Accept-Encoding': encoding },
+              });
+              expect(response.headers.get('Content-Encoding'), label).toBe(
+                encoding,
+              );
+              expect(
+                decompress(await response.arrayBuffer()).toString(),
+                label,
+              ).toBe(content);
+            }
+          }
+        }
+      });
+
+      test('never redirects to another host', async () => {
+        const paths = [
+          '//evil.example',
+          '//evil.example/',
+          '//about/',
+          '//about',
+          '//demo',
+        ];
+        for (const site of SITES) {
+          for (const path of site.prefixes.flatMap((prefix) =>
+            paths.map((path) => `${prefix}${path}`),
+          )) {
+            const response = await requestRaw(site, path);
+            const target = response.match(/^location: (.*)\r$/im)?.[1] ?? '/';
+
+            expect(
+              new URL(target, 'http://site.example').host,
+              `${site.label}: ${path}`,
+            ).toBe('site.example');
+          }
+        }
+      });
+    });
+  });
+
+  describe('file', () => {
+    describe('request', () => {
+      test('returns the file below the base and without it', async () => {
+        const files = [
+          ['/_astro/app.css', STYLES, 'public, max-age=31536000, immutable'],
+          ['/robots.txt', ROBOTS, 'public, max-age=86400, must-revalidate'],
+          ['/data', ENDPOINT, 'public, max-age=86400, must-revalidate'],
+          ['/report.html', REPORT, 'public, max-age=86400, must-revalidate'],
+          ['/report', REPORT, 'public, max-age=86400, must-revalidate'],
+          [
+            '/public.html',
+            PUBLIC_HTML,
+            'public, max-age=86400, must-revalidate',
+          ],
+          ['/public', PUBLIC_HTML, 'public, max-age=86400, must-revalidate'],
+          ['/demo/', DEMO, 'public, max-age=86400, must-revalidate'],
+          ['/demo/index.html', DEMO, 'public, max-age=86400, must-revalidate'],
+        ] as const;
+
+        for (const site of SITES) {
+          for (const prefix of site.prefixes) {
+            for (const [path, content, cacheControl] of files) {
+              const label = `${site.label}: ${prefix}${path}`;
+              const response = await request(site, `${prefix}${path}`);
+
+              expect(response.status, label).toBe(200);
+              expect(response.headers.get('Cache-Control'), label).toBe(
+                cacheControl,
+              );
+              expect(await response.text(), label).toBe(content);
+            }
+          }
+        }
+      });
+
+      test('redirects a folder to its URL with a slash', async () => {
+        const query = '?a=1&b=%2F&c=//evil.example';
+        for (const site of SITES) {
+          for (const prefix of site.prefixes) {
+            for (const method of ['GET', 'HEAD']) {
+              const label = `${site.label}: ${method} ${prefix}/demo`;
+              const response = await request(site, `${prefix}/demo${query}`, {
+                method,
+              });
+
+              expect(response.status, label).toBe(301);
+              expect(response.headers.get('Location'), label).toBe(
+                `${site.prefix}/demo/${query}`,
+              );
+              expect(response.headers.get('Cache-Control'), label).toBe(
+                'public, max-age=86400, must-revalidate',
+              );
+            }
+          }
+        }
+      });
+
+      test('does not return the file with a trailing slash', async () => {
+        const files = [
+          ['/robots.txt/', ROBOTS],
+          ['/report/', REPORT],
+          ['/report.html/', REPORT],
+          ['/public/', PUBLIC_HTML],
+        ] as const;
+        for (const site of SITES) {
+          for (const prefix of site.prefixes) {
+            for (const [path, content] of files) {
+              const label = `${site.label}: ${prefix}${path}`;
+              const response = await request(site, `${prefix}${path}`);
+
+              // For `never`, Astro removes the slash of any path.
+              expect(response.status, label).toBe(
+                site.trailingSlash === 'never' ? 301 : 404,
+              );
+              expect(await response.text(), label).not.toBe(content);
+            }
+          }
+        }
+      });
+
+      test('returns an endpoint under the URL that Astro prefers', async () => {
+        for (const site of SITES) {
+          if (site.trailingSlash !== 'always') continue;
+          for (const prefix of site.prefixes) {
+            for (const path of ['/data/', '/report.v1-beta/']) {
+              const label = `${site.label}: ${prefix}${path}`;
+              const response = await request(site, `${prefix}${path}`);
+
+              expect(response.status, label).toBe(200);
+              expect(await response.text(), label).toBe(ENDPOINT);
+            }
+          }
+        }
+      });
+
+      test('keeps outside files out of reach', async () => {
+        const paths = [
+          '/link.txt',
+          '/link.txt/',
+          '/..%2f..%2f..%2fsecret.txt',
+          '/..%2f..%2f..%2fsecret.txt/',
+          '/%2e%2e%2f%2e%2e%2f%2e%2e%2fsecret.txt',
+        ];
+        for (const site of SITES) {
+          for (const prefix of site.prefixes) {
+            for (const path of paths) {
+              const label = `${site.label}: ${prefix}${path}`;
+              const response = await request(site, `${prefix}${path}`);
+
+              expect(response.status, label).not.toBe(200);
+              expect(await response.text(), label).not.toContain(SECRET);
+            }
+          }
+        }
+      });
+    });
+  });
+
+  describe('other path', () => {
+    describe('request', () => {
+      test('returns the error page for an unknown path', async () => {
+        for (const site of SITES) {
+          const paths = [
+            ...site.prefixes.map((prefix) => `${prefix}/unknown`),
+            // The page `/tags/index` does not stand for its folder.
+            ...site.prefixes.map((prefix) => `${prefix}/tags`),
+            '/docs-old/unknown',
+            '/docs-old',
+          ];
+          for (const path of paths) {
+            for (const slash of ['', '/']) {
+              const url = `${path}${slash}`;
+              if (isPreferred(site, slash)) {
+                await expectNotFound(site, url);
+                continue;
+              }
+              // Astro redirects to the preferred form before it looks for a route.
+              const label = `${site.label}: ${url}`;
+              const response = await request(site, url);
+              const target = response.headers.get('Location') ?? '';
+              expect(response.status, label).toBe(301);
+              expect(target, label).toBe(`${path}${slash ? '' : '/'}`);
+              await expectNotFound(site, target, label);
+            }
+          }
+        }
+      });
+
+      test('leaves error pages below the base to Astro', async () => {
+        for (const site of SITES) {
+          const direct = await request(site, '/404');
+          expect(direct.status, site.label).toBe(200);
+
+          if (site.prefix) await expectNotFound(site, '/docs/404.html');
+        }
+      });
+
+      test('renders an on-demand page', async () => {
+        for (const site of SITES) {
+          const slash = site.trailingSlash === 'always' ? '/' : '';
+          for (const prefix of site.prefixes) {
+            const response = await request(site, `${prefix}/live${slash}`);
+
+            expect(response.headers.get('x-astro-cache')).toBe('BYPASS');
+            expect(await response.text(), site.label).toBe(ON_DEMAND);
+          }
+        }
+      });
     });
   });
 });

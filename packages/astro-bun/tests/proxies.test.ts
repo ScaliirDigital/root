@@ -228,197 +228,215 @@ afterAll(async () => {
 });
 
 describe('Server', () => {
-  describe('request through listed proxy', () => {
-    test('returns the forwarded address, host and protocol', async () => {
-      for (const site of ['listed', 'restricted'] as const) {
-        const response = await request(site, '/request', FORWARDED);
+  describe('listed proxy', () => {
+    describe('forward', () => {
+      test('returns the forwarded address, host and protocol', async () => {
+        for (const site of ['listed', 'restricted'] as const) {
+          const response = await request(site, '/request', FORWARDED);
 
-        expect(await response.json(), site).toEqual({
-          url: 'https://site.example/request',
-          clientAddress: '203.0.113.9',
-          body: '',
-        });
-      }
-    });
-
-    test('ignores invalid, empty and missing values', async () => {
-      const cases: Record<string, string>[] = [
-        {
-          'X-Forwarded-For': '203.0.113.9, junk',
-          'X-Forwarded-Proto': 'ftp',
-          'X-Forwarded-Host': 'user@site.example',
-        },
-        {
-          'X-Forwarded-For': '',
-          'X-Forwarded-Proto': '',
-          'X-Forwarded-Host': '',
-        },
-        {},
-      ];
-
-      for (const headers of cases) {
-        const response = await request('listed', '/request', headers);
-
-        expect(await response.json(), JSON.stringify(headers)).toEqual(
-          connectionOf('listed'),
-        );
-      }
-    });
-
-    test('ignores a host outside the allowed domains', async () => {
-      const response = await request('restricted', '/request', {
-        ...FORWARDED,
-        'X-Forwarded-Host': 'evil.example',
-      });
-
-      expect(await response.json()).toEqual({
-        ...connectionOf('restricted'),
-        clientAddress: '203.0.113.9',
-      });
-    });
-
-    test('ignores a forged first value of an allowed host', async () => {
-      const response = await request('restricted', '/request', {
-        ...FORWARDED,
-        'X-Forwarded-Host': 'site.example, evil.example',
-      });
-
-      expect(await response.json()).toEqual({
-        ...connectionOf('restricted'),
-        clientAddress: '203.0.113.9',
-      });
-    });
-  });
-
-  describe('request without listed proxy', () => {
-    test('keeps the address, host and protocol of the connection', async () => {
-      for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
-        const response = await request(site, '/request', FORWARDED);
-
-        expect(await response.json(), site).toEqual(connectionOf(site));
-      }
-    });
-  });
-
-  describe('submit form', () => {
-    test('accepts the forwarded origin and keeps the body', async () => {
-      for (const site of ['listed', 'restricted'] as const) {
-        const response = await submitForm(
-          site,
-          'https://site.example',
-          FORWARDED,
-        );
-
-        expect(response.status, site).toBe(200);
-        expect(await response.json(), site).toEqual({
-          url: 'https://site.example/request',
-          clientAddress: '203.0.113.9',
-          body: 'name=value',
-        });
-      }
-    });
-
-    test('rejects a foreign origin', async () => {
-      for (const site of ['listed', 'restricted'] as const) {
-        const response = await submitForm(
-          site,
-          'https://evil.example',
-          FORWARDED,
-        );
-
-        expect(response.status, site).toBe(403);
-      }
-    });
-
-    test('rejects the forwarded origin without a listed proxy', async () => {
-      for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
-        const response = await submitForm(
-          site,
-          'https://site.example',
-          FORWARDED,
-        );
-
-        expect(response.status, site).toBe(403);
-      }
-    });
-  });
-
-  describe('request cached page through proxy', () => {
-    test('separates protocol and host of a listed proxy', async () => {
-      const origins = [
-        'https://a.example',
-        'http://a.example',
-        'https://b.example',
-        'https://a.example:8443',
-      ];
-
-      for (const status of ['MISS', 'HIT'] as const) {
-        for (const origin of origins) {
-          const { protocol, host } = new URL(origin);
-          const headers = {
-            'X-Forwarded-Proto': protocol.slice(0, -1),
-            'X-Forwarded-Host': host,
-          };
-          await expectCachedPage('listed', headers, status, `${origin}/cached`);
+          expect(await response.json(), site).toEqual({
+            url: 'https://site.example/request',
+            clientAddress: '203.0.113.9',
+            body: '',
+          });
         }
-      }
-    });
+      });
 
-    test('ignores rejected values', async () => {
-      for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
-        const url = `${origins[site]}/cached`;
+      test('ignores invalid, empty and missing values', async () => {
+        const cases: Record<string, string>[] = [
+          {
+            'X-Forwarded-For': '203.0.113.9, junk',
+            'X-Forwarded-Proto': 'ftp',
+            'X-Forwarded-Host': 'user@site.example',
+          },
+          {
+            'X-Forwarded-For': '',
+            'X-Forwarded-Proto': '',
+            'X-Forwarded-Host': '',
+          },
+          {},
+        ];
 
-        await expectCachedPage(site, FORWARDED, 'MISS', url);
-        await expectCachedPage(site, {}, 'HIT', url);
-      }
-    });
+        for (const headers of cases) {
+          const response = await request('listed', '/request', headers);
 
-    test('separates values that Astro applies itself', async () => {
-      const https = {
-        'X-Forwarded-Proto': 'https',
-        'X-Forwarded-Host': 'site.example',
-      };
-      const cases: [Record<string, string>, string][] = [
-        [https, 'https://site.example'],
-        [{ ...https, 'X-Forwarded-Proto': 'http' }, 'http://site.example'],
-        [
-          { ...https, 'X-Forwarded-Host': 'other.example' },
-          'https://other.example',
-        ],
-        [{ ...https, 'X-Forwarded-Port': '8443' }, 'https://site.example:8443'],
-        [{}, origins.restrictedOnly],
-      ];
-
-      for (const status of ['MISS', 'HIT'] as const) {
-        for (const [headers, origin] of cases) {
-          await expectCachedPage(
-            'restrictedOnly',
-            headers,
-            status,
-            `${origin}/cached`,
+          expect(await response.json(), JSON.stringify(headers)).toEqual(
+            connectionOf('listed'),
           );
         }
-      }
+      });
+
+      test('ignores a host outside the allowed domains', async () => {
+        const response = await request('restricted', '/request', {
+          ...FORWARDED,
+          'X-Forwarded-Host': 'evil.example',
+        });
+
+        expect(await response.json()).toEqual({
+          ...connectionOf('restricted'),
+          clientAddress: '203.0.113.9',
+        });
+      });
+
+      test('ignores a forged first value of an allowed host', async () => {
+        const response = await request('restricted', '/request', {
+          ...FORWARDED,
+          'X-Forwarded-Host': 'site.example, evil.example',
+        });
+
+        expect(await response.json()).toEqual({
+          ...connectionOf('restricted'),
+          clientAddress: '203.0.113.9',
+        });
+      });
     });
   });
 
-  describe('request other content through proxy', () => {
-    test('serves static files, cached pages and error pages', async () => {
-      const file = await request('listed', '/file.txt', FORWARDED);
-      expect(file.headers.get('x-astro-cache')).toBe('STATIC');
-      expect(await file.text()).toBe(STATIC_FILE);
+  describe('unlisted proxy', () => {
+    describe('forward', () => {
+      test('keeps the address, host and protocol of the connection', async () => {
+        for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
+          const response = await request(site, '/request', FORWARDED);
 
-      for (const status of ['MISS', 'HIT']) {
-        const page = await request('listed', '/cached', FORWARDED);
-        expect(page.headers.get('x-astro-cache')).toBe(status);
-        expect(await page.json(), status).toMatchObject({
-          url: 'https://site.example/cached',
-        });
-      }
+          expect(await response.json(), site).toEqual(connectionOf(site));
+        }
+      });
+    });
+  });
 
-      const unknown = await request('listed', '/unknown', FORWARDED);
-      expect(unknown.status).toBe(404);
-      expect(await unknown.text()).toBe(NOT_FOUND_PAGE);
+  describe('form', () => {
+    describe('submit', () => {
+      test('accepts the forwarded origin and keeps the body', async () => {
+        for (const site of ['listed', 'restricted'] as const) {
+          const response = await submitForm(
+            site,
+            'https://site.example',
+            FORWARDED,
+          );
+
+          expect(response.status, site).toBe(200);
+          expect(await response.json(), site).toEqual({
+            url: 'https://site.example/request',
+            clientAddress: '203.0.113.9',
+            body: 'name=value',
+          });
+        }
+      });
+
+      test('rejects a foreign origin', async () => {
+        for (const site of ['listed', 'restricted'] as const) {
+          const response = await submitForm(
+            site,
+            'https://evil.example',
+            FORWARDED,
+          );
+
+          expect(response.status, site).toBe(403);
+        }
+      });
+
+      test('rejects the forwarded origin without a listed proxy', async () => {
+        for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
+          const response = await submitForm(
+            site,
+            'https://site.example',
+            FORWARDED,
+          );
+
+          expect(response.status, site).toBe(403);
+        }
+      });
+    });
+  });
+
+  describe('cached page through proxy', () => {
+    describe('request', () => {
+      test('separates protocol and host of a listed proxy', async () => {
+        const origins = [
+          'https://a.example',
+          'http://a.example',
+          'https://b.example',
+          'https://a.example:8443',
+        ];
+
+        for (const status of ['MISS', 'HIT'] as const) {
+          for (const origin of origins) {
+            const { protocol, host } = new URL(origin);
+            const headers = {
+              'X-Forwarded-Proto': protocol.slice(0, -1),
+              'X-Forwarded-Host': host,
+            };
+            await expectCachedPage(
+              'listed',
+              headers,
+              status,
+              `${origin}/cached`,
+            );
+          }
+        }
+      });
+
+      test('ignores rejected values', async () => {
+        for (const site of ['off', 'unlisted', 'restrictedUnlisted'] as const) {
+          const url = `${origins[site]}/cached`;
+
+          await expectCachedPage(site, FORWARDED, 'MISS', url);
+          await expectCachedPage(site, {}, 'HIT', url);
+        }
+      });
+
+      test('separates values that Astro applies itself', async () => {
+        const https = {
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-Host': 'site.example',
+        };
+        const cases: [Record<string, string>, string][] = [
+          [https, 'https://site.example'],
+          [{ ...https, 'X-Forwarded-Proto': 'http' }, 'http://site.example'],
+          [
+            { ...https, 'X-Forwarded-Host': 'other.example' },
+            'https://other.example',
+          ],
+          [
+            { ...https, 'X-Forwarded-Port': '8443' },
+            'https://site.example:8443',
+          ],
+          [{}, origins.restrictedOnly],
+        ];
+
+        for (const status of ['MISS', 'HIT'] as const) {
+          for (const [headers, origin] of cases) {
+            await expectCachedPage(
+              'restrictedOnly',
+              headers,
+              status,
+              `${origin}/cached`,
+            );
+          }
+        }
+      });
+    });
+  });
+
+  describe('other content through proxy', () => {
+    describe('request', () => {
+      test('serves static files, cached pages and error pages', async () => {
+        const file = await request('listed', '/file.txt', FORWARDED);
+        expect(file.headers.get('x-astro-cache')).toBe('STATIC');
+        expect(await file.text()).toBe(STATIC_FILE);
+
+        for (const status of ['MISS', 'HIT']) {
+          const page = await request('listed', '/cached', FORWARDED);
+          expect(page.headers.get('x-astro-cache')).toBe(status);
+          expect(await page.json(), status).toMatchObject({
+            url: 'https://site.example/cached',
+          });
+        }
+
+        const unknown = await request('listed', '/unknown', FORWARDED);
+        expect(unknown.status).toBe(404);
+        expect(await unknown.text()).toBe(NOT_FOUND_PAGE);
+      });
     });
   });
 });
