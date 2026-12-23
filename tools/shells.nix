@@ -32,6 +32,13 @@
     biome
   ];
 
+  # The release tool handles packages in several languages.
+  releasePackages = with pkgs; [
+    bun
+    biome
+    cargo
+  ];
+
   actionsPackages = with pkgs; [
     actionlint
     shellcheck
@@ -118,6 +125,31 @@ in {
     };
   };
 
+  release = shell {
+    packages = devPackages ++ releasePackages;
+
+    passthru = {
+      probes = [
+        "bun --version"
+        "biome --version"
+        "cargo --version"
+      ];
+
+      workdirs = ["tools/release"];
+      hosts = ["registry.npmjs.org"];
+
+      prefetch = [
+        "bun install --frozen-lockfile"
+      ];
+
+      verify = {
+        fix = "biome check --write";
+        lint = "biome check";
+        test = "bun test";
+      };
+    };
+  };
+
   actions = shell {
     packages = devPackages ++ actionsPackages;
     passthru.probes = [
@@ -128,7 +160,7 @@ in {
   };
 
   default = shell {
-    packages = devPackages ++ rustPackages ++ testPackages ++ webPackages ++ actionsPackages;
+    packages = devPackages ++ rustPackages ++ testPackages ++ webPackages ++ releasePackages ++ actionsPackages;
     env = rustEnv;
 
     shellHook = ''
