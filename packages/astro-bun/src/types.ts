@@ -12,6 +12,10 @@ export type AdapterOptions = {
   adapterDir: string;
   /** Name of the assets directory (default `_astro`). */
   assets: string;
+  /** Path prefix of the site without a trailing slash. Empty if it has none. */
+  base: string;
+  /** Whether the URLs of pages end with a slash. */
+  trailingSlash: 'always' | 'never' | 'ignore';
   /** `Cache-Control` header for non-hashed static assets. */
   staticCacheControl: string;
   /** Image endpoint route with leading slash (e.g. `"/_image"`). */
@@ -61,6 +65,12 @@ export type ManifestEntry = {
   headers: Record<string, string>;
   /** Relative file path within client dir. */
   filePath: string;
+  /**
+   * `page` for a page under its route, `errorPage` for a prerendered error page
+   * under any path, `folder` for the `index.html` of a folder that is not a page
+   * under the path of the folder. Missing for any other file.
+   */
+  type?: 'page' | 'errorPage' | 'folder';
 };
 
 export type StaticManifest = Record<string, ManifestEntry>;

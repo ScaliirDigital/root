@@ -182,6 +182,24 @@ export default defineConfig({
 });
 ```
 
+## URLs of pages and files
+
+Prerendered pages and static files are found under the URLs that Astro generates for them. The server supports all values of [`trailingSlash`](https://docs.astro.build/en/reference/configuration-reference/#trailingslash), [`build.format`](https://docs.astro.build/en/reference/configuration-reference/#buildformat) and [`base`](https://docs.astro.build/en/reference/configuration-reference/#base). They need no adapter option.
+
+| `trailingSlash` | `/about` | `/about/` |
+| --- | --- | --- |
+| `ignore` | Returns the page. | Returns the page. |
+| `always` | Redirects to `/about/`. | Returns the page. |
+| `never` | Returns the page. | Redirects to `/about`. |
+
+- Redirects have status 301, keep the query string and use the `Cache-Control` header of the page or file they lead to.
+- With a `base` such as `/docs`, pages and files are found below it. They also stay reachable without it, because some proxies remove the prefix. Redirects always lead to the URL with the `base`. If a path fits both ways, the one below the `base` wins.
+- Files such as `/robots.txt` are never redirected.
+- An `index.html` in a folder of `public`, such as `public/demo/index.html`, is returned under `/demo/`. `/demo` redirects there for every value of `trailingSlash`, because relative links in the file only work with the slash.
+- Any other HTML file in `public`, such as `public/report.html`, is returned under `/report.html` and `/report`, but not under `/report/`.
+
+These settings are fixed at build time, so rebuild the site after a change.
+
 ## Custom error pages
 
 Add `src/pages/404.astro` and `src/pages/500.astro` to replace the default responses for unknown paths and failing routes. Both pages can be prerendered or rendered on demand.
@@ -224,7 +242,7 @@ The image endpoint is an exception. Only the parameters that change the image co
 | `STALE` | Stale cached response served; background revalidation in progress. |
 | `MISS` | No cache entry; response was rendered and stored. |
 | `BYPASS` | Route opted out of caching (no `s-maxage` directive), or the response is a prerendered error page. |
-| `STATIC` | Static asset served from disk; cache not applicable. |
+| `STATIC` | Static asset or prerendered page served from disk, or a redirect to one; cache not applicable. |
 
 ### Opting routes into the cache
 

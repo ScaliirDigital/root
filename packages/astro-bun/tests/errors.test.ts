@@ -89,6 +89,8 @@ function astroModules({
         },
         imageEndpointRoute: '/_image',
         staticCacheControl,
+        base: base === '/' ? '' : base,
+        trailingSlash: 'ignore',
         host: '127.0.0.1',
         port: 0,
       })};
@@ -186,6 +188,7 @@ async function writeSite(name: SiteName, site: Site): Promise<void> {
     await writeFile(join(clientDir, filePath), content);
     manifest[`/${filePath}`] = {
       filePath,
+      type: 'errorPage',
       headers: {
         // The 500 page has its own value, as Astro middleware can set it.
         'cache-control': filePath.startsWith('500')
