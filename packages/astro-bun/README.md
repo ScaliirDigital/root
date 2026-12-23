@@ -258,6 +258,8 @@ Astro.response.headers.set(
 
 Routes without `s-maxage` are passed through and tagged `BYPASS`.
 
+A response that sets a cookie is never stored, even with `s-maxage`.
+
 ## Cache invalidation
 
 Two functions are exposed for on-demand invalidation:

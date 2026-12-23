@@ -54,6 +54,8 @@ function extractCacheableEntry(
   const ccHeader = headers.find(([n]) => n === 'cache-control')?.[1] ?? '';
   const sMaxAge = parseDirective(ccHeader, 's-maxage');
   if (!sMaxAge || sMaxAge <= 0) return undefined;
+  // A cookie belongs to one visitor.
+  if (headers.some(([name]) => name === 'set-cookie')) return undefined;
 
   return {
     body,
