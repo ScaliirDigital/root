@@ -219,6 +219,58 @@ describe('Adapter', () => {
     });
   });
 
+  describe('set up connection limits', () => {
+    test('leaves the defaults to Bun', async () => {
+      const { config } = await setUp(bun());
+
+      const options = readServerOptions(config);
+      expect(options).not.toHaveProperty('maxRequestBodySize');
+      expect(options).not.toHaveProperty('idleTimeout');
+    });
+
+    test('passes the smallest and largest values to the server', async () => {
+      const cases = [
+        { maxRequestBodySize: 1, idleTimeout: 0 },
+        { maxRequestBodySize: Number.MAX_SAFE_INTEGER, idleTimeout: 255 },
+      ];
+
+      for (const limits of cases) {
+        const { config } = await setUp(bun(limits));
+
+        expect(readServerOptions(config)).toMatchObject(limits);
+      }
+    });
+
+    test('stops at an invalid value', async () => {
+      const invalid = [-1, 1.5, Number.NaN, Infinity, '10', null, true, 5n];
+      const cases = [
+        {
+          name: 'maxRequestBodySize',
+          values: [...invalid, 0, Number.MAX_SAFE_INTEGER + 1],
+          range: 'from 1 to 9007199254740991',
+        },
+        {
+          name: 'idleTimeout',
+          values: [...invalid, 256],
+          range: 'from 0 to 255',
+        },
+      ];
+
+      for (const { name, values, range } of cases) {
+        for (const value of values) {
+          for (const command of ['dev', 'build'] as const) {
+            await expect(
+              setUp(bun({ [name]: value }), { command }),
+              `${command} ${name} ${value}`,
+            ).rejects.toThrow(
+              `for the astro-bun option "${name}". Use a whole number ${range}.`,
+            );
+          }
+        }
+      }
+    });
+  });
+
   describe('set up images', () => {
     test('selects the image endpoint for the command', async () => {
       const entrypoints = {
