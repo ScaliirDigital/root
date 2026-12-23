@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inspect } from 'node:util';
 import type {
   AstroAdapter,
   AstroConfig,
@@ -61,7 +62,33 @@ type BunAdapterConfig = {
    * `X-Forwarded-Proto` and `X-Forwarded-Host` headers count.
    */
   trustedProxies?: string[];
+  /** Largest accepted request body in bytes. Defaults to 128 MiB. */
+  maxRequestBodySize?: number;
+  /**
+   * Seconds without traffic until a connection is closed, up to 255. This also
+   * covers pages that take longer to render. `0` turns it off. Defaults to 10.
+   */
+  idleTimeout?: number;
 };
+
+/**
+ * Throws if an option is set to anything but a whole number in the range. Bun
+ * reports some of these values only when the server starts, and others never.
+ */
+function checkWholeNumber(
+  name: 'maxRequestBodySize' | 'idleTimeout',
+  value: unknown,
+  min: number,
+  max: number,
+): void {
+  if (value === undefined) return;
+  if (Number.isInteger(value) && Number(value) >= min && Number(value) <= max) {
+    return;
+  }
+  throw new Error(
+    `Invalid value ${inspect(value)} for the astro-bun option "${name}". Use a whole number from ${min} to ${max}.`,
+  );
+}
 
 export default function bun(
   adapterConfig?: BunAdapterConfig,
@@ -71,6 +98,8 @@ export default function bun(
     'public, max-age=86400, must-revalidate';
   const compress = adapterConfig?.compress ?? true;
   const trustedProxies = adapterConfig?.trustedProxies;
+  const maxRequestBodySize = adapterConfig?.maxRequestBodySize;
+  const idleTimeout = adapterConfig?.idleTimeout;
 
   let config: AstroConfig | undefined;
   let command: string | undefined;
@@ -131,6 +160,13 @@ export default function bun(
         const isDevMode = command === 'dev';
         // Throws for an invalid entry, so that a mistake stops the build.
         if (trustedProxies) createProxyMatcher(trustedProxies);
+        checkWholeNumber(
+          'maxRequestBodySize',
+          maxRequestBodySize,
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+        checkWholeNumber('idleTimeout', idleTimeout, 0, 255);
         const cacheConfig: CacheConfig =
           typeof adapterConfig?.cache === 'object' ? adapterConfig.cache : {};
 
@@ -164,6 +200,8 @@ export default function bun(
                 }
               : false,
           trustedProxies,
+          maxRequestBodySize,
+          idleTimeout,
         };
 
         setAdapter(getAdapter());

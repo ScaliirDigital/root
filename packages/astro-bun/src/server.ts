@@ -186,6 +186,8 @@ const host =
 export const server = Bun.serve({
   port,
   hostname: host,
+  maxRequestBodySize: config.maxRequestBodySize,
+  idleTimeout: config.idleTimeout,
   async fetch(incoming, server) {
     const address = server.requestIP(incoming)?.address;
     const { request, clientAddress } = isTrustedProxy

@@ -64,6 +64,8 @@ All options are optional.
 | `compress` | `boolean` | `true` | Generate Brotli and gzip versions of static assets at build time. |
 | `staticCacheControl` | `string` | `public, max-age=86400, must-revalidate` | `Cache-Control` header for non-hashed static assets. |
 | `trustedProxies` | `string[]` | off | IP addresses and CIDR ranges of the reverse proxies whose forwarded headers count. See [Reverse proxy](#reverse-proxy). |
+| `maxRequestBodySize` | `number` | `134217728` (128 MiB) | Largest accepted request body in bytes. See [Request body size](#request-body-size). |
+| `idleTimeout` | `number` | `10` | Seconds without traffic until a connection is closed. `0` turns it off. See [Idle timeout](#idle-timeout). |
 
 ### Compression
 
@@ -107,6 +109,45 @@ With the option on, your site code sees only the accepted value in each of the t
 If you set [`security.allowedDomains`](https://docs.astro.build/en/reference/configuration-reference/#securityalloweddomains) in Astro, a forwarded host or protocol counts only if that setting allows it. Without it, every valid host from a listed proxy counts.
 
 The option has no effect on requests in `astro dev`.
+
+### Request body size
+
+`maxRequestBodySize` is the limit of `Bun.serve` for all routes. Lower it if your site has no uploads. 1 MiB is enough for most forms:
+
+```ts
+adapter: bun({
+  maxRequestBodySize: 1024 * 1024,
+}),
+```
+
+The value is a whole number of bytes from `1` to `9007199254740991`. Any other value stops the build and `astro dev`.
+
+Bun answers a larger body with status 413 and closes the connection. The answer has no content, and your error pages do not apply. Two cases differ:
+
+- A chunked body has no known length, so Bun counts it while your site reads it. A route that does not read the body answers as usual.
+- Some clients report a broken connection instead of the status, because they are still sending when the connection closes.
+
+Limits of Astro such as `security.actionBodySizeLimit` still apply. The smaller limit wins. To allow larger actions than either limit, raise both.
+
+### Idle timeout
+
+`idleTimeout` is the timeout of `Bun.serve` for all connections. It also covers slow pages: while a page renders, no data is sent. If that takes longer than the timeout, the visitor loses the connection without any response. A streamed response with a long pause between two parts breaks off in the same way.
+
+Raise the value if your site has slow pages:
+
+```ts
+adapter: bun({
+  idleTimeout: 60,
+}),
+```
+
+The value is a whole number of seconds from `0` to `255`. Any other value stops the build and `astro dev`.
+
+- Bun closes a connection up to 4 seconds earlier or later than configured. Leave some room above your slowest page.
+- A very slow upload, below about 20 KB per second, can also lose its connection, although data still arrives.
+- `0` keeps connections open without a limit, so clients can hold them for as long as they like. Use it only behind a reverse proxy with its own timeouts.
+
+Both options are fixed at build time, so rebuild the site after a change. They have no effect on requests in `astro dev`.
 
 ### `CacheOptions`
 

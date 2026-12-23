@@ -25,6 +25,13 @@ export type AdapterOptions = {
   cache: false | CacheOptions;
   /** Addresses and CIDR ranges of the proxies whose headers count. */
   trustedProxies?: string[];
+  /** Largest accepted request body in bytes. The default of Bun if missing. */
+  maxRequestBodySize?: number;
+  /**
+   * Seconds without traffic until a connection is closed. `0` turns it off. The
+   * default of Bun if missing.
+   */
+  idleTimeout?: number;
 };
 
 /** Resolved cache configuration. */
