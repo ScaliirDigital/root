@@ -54,64 +54,78 @@ function api(previous: unknown[], authorType = 'User') {
   };
 }
 
-describe('GitHub metadata', () => {
-  test('renders authors, commit links and new contributors', async () => {
-    const [result] = await enrichPlans([plan], 'example/root', api([]));
+describe('GitHub', () => {
+  describe('release plan', () => {
+    describe('enrich', () => {
+      test('renders authors, commit links and new contributors', async () => {
+        const [result] = await enrichPlans([plan], 'example/root', api([]));
 
-    expect(result.newContributors).toEqual([{ login: 'alice', isBot: false }]);
+        expect(result.newContributors).toEqual([
+          { login: 'alice', isBot: false },
+        ]);
 
-    const markdown = renderChangelog(result);
+        const markdown = renderChangelog(result);
 
-    expect(markdown).toContain(
-      'handle empty input by [@alice](https://github.com/alice)',
-    );
-    expect(markdown).toContain(
-      `https://github.com/example/root/commit/${plan.commits[0]?.sha}`,
-    );
+        expect(markdown).toContain(
+          'handle empty input by [@alice](https://github.com/alice)',
+        );
+        expect(markdown).toContain(
+          `https://github.com/example/root/commit/${plan.commits[0]?.sha}`,
+        );
 
-    expect(markdown).not.toContain('/pull/61');
-    expect(markdown).not.toContain('(#61)');
-    expect(markdown).not.toContain('input (#61)');
-    expect(markdown).toContain('### 👋 New Contributors');
-  });
+        expect(markdown).not.toContain('/pull/61');
+        expect(markdown).not.toContain('(#61)');
+        expect(markdown).not.toContain('input (#61)');
+        expect(markdown).toContain('### 👋 New Contributors');
+      });
 
-  test('does not label existing authors as new contributors', async () => {
-    const [result] = await enrichPlans(
-      [plan],
-      'example/root',
-      api([{ sha: plan.baseSha }]),
-    );
+      test('does not label existing authors as new contributors', async () => {
+        const [result] = await enrichPlans(
+          [plan],
+          'example/root',
+          api([{ sha: plan.baseSha }]),
+        );
 
-    expect(result.newContributors).toEqual([]);
-    expect(renderChangelog(result)).not.toContain('New Contributors');
-  });
+        expect(result.newContributors).toEqual([]);
+        expect(renderChangelog(result)).not.toContain('New Contributors');
+      });
 
-  test('excludes bots from new contributors', async () => {
-    const [result] = await enrichPlans([plan], 'example/root', api([], 'Bot'));
+      test('excludes bots from new contributors', async () => {
+        const [result] = await enrichPlans(
+          [plan],
+          'example/root',
+          api([], 'Bot'),
+        );
 
-    expect(result.newContributors).toEqual([]);
-  });
+        expect(result.newContributors).toEqual([]);
+      });
 
-  test('skips network requests when no commits exist', async () => {
-    const unchanged = {
-      ...plan,
-      nextVersion: null,
-      bump: null,
-      commits: [],
-    };
+      test('skips network requests when no commits exist', async () => {
+        const unchanged = {
+          ...plan,
+          nextVersion: null,
+          bump: null,
+          commits: [],
+        };
 
-    const results = await enrichPlans([unchanged], 'example/root', async () => {
-      throw new Error('No request should occur');
+        const results = await enrichPlans(
+          [unchanged],
+          'example/root',
+          async () => {
+            throw new Error('No request should occur');
+          },
+        );
+
+        expect(results).toEqual([unchanged]);
+      });
+
+      test('propagates API errors instead of guessing contributor status', async () => {
+        await expect(
+          enrichPlans([plan], 'example/root', async () => {
+            throw new Error('GitHub unavailable');
+          }),
+        ).rejects.toThrow('GitHub unavailable');
+      });
     });
-
-    expect(results).toEqual([unchanged]);
-  });
-
-  test('propagates API errors instead of guessing contributor status', async () => {
-    await expect(
-      enrichPlans([plan], 'example/root', async () => {
-        throw new Error('GitHub unavailable');
-      }),
-    ).rejects.toThrow('GitHub unavailable');
   });
 });
