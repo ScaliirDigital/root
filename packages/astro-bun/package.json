@@ -1,19 +1,24 @@
 {
   "name": "@scale.digital/astro-bun",
   "version": "0.1.3",
-  "description": "A native Bun adapter for Astro 7 — runs SSR, hybrid, and static sites directly on Bun.serve",
+  "description": "Bun adapter for Astro 7 with SSR, built-in response caching, precompressed assets and reverse proxy support",
   "keywords": [
     "astro",
     "astro-integration",
     "astro-adapter",
+    "withastro",
     "bun",
+    "bun-adapter",
     "ssr",
+    "server",
     "cache",
     "isr",
     "swr",
     "compression",
     "brotli",
-    "gzip"
+    "gzip",
+    "reverse-proxy",
+    "self-hosted"
   ],
   "homepage": "https://github.com/ScaliirDigital/root/tree/main/packages/astro-bun#readme",
   "bugs": {
