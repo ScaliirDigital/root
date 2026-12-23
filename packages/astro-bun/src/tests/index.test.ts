@@ -45,10 +45,13 @@ function createConfig(overrides: object = {}): AstroConfig {
   const outDir = pathToFileURL(join(root, 'dist/'));
   return {
     outDir,
+    base: '/',
+    trailingSlash: 'ignore',
     build: {
       client: new URL('client/', outDir),
       server: new URL('server/', outDir),
       assets: '_astro',
+      format: 'directory',
     },
     image: { endpoint: { route: '/_image' } },
     server: { host: false, port: 4321 },
@@ -355,6 +358,25 @@ describe('Adapter', () => {
       });
     });
 
+    test('passes the base without its trailing slash', async () => {
+      const cases = [
+        ['/', ''],
+        ['/docs', '/docs'],
+        ['/docs/', '/docs'],
+      ] as const;
+
+      for (const [base, expected] of cases) {
+        const { config } = await setUp(bun(), {
+          config: createConfig({ base, trailingSlash: 'always' }),
+        });
+
+        expect(readServerOptions(config), base).toMatchObject({
+          base: expected,
+          trailingSlash: 'always',
+        });
+      }
+    });
+
     test('ignores unrelated modules', async () => {
       const { config } = await setUp(bun());
       const plugin = findPlugin(config);
@@ -408,7 +430,13 @@ describe('Adapter', () => {
       await writeFile(join(clientDir, 'index.html'), '<p>Home</p>');
       const policy = "default-src 'self'";
       const routeToHeaders = new Map([
-        ['/', { headers: new Headers({ 'Content-Security-Policy': policy }) }],
+        [
+          '/',
+          {
+            headers: new Headers({ 'Content-Security-Policy': policy }),
+            route: { type: 'page' },
+          },
+        ],
       ]) as unknown as RouteToHeaders;
       const integration = bun();
       await setUp(integration);
@@ -418,6 +446,97 @@ describe('Adapter', () => {
 
       const manifest = await readManifest();
       expect(manifest['/'].headers['content-security-policy']).toBe(policy);
+    });
+
+    test('matches the routes that Astro ends with a slash', async () => {
+      await mkdir(join(clientDir, 'tags'));
+      await writeFile(join(clientDir, 'tags', 'red.html'), '<p>Red</p>');
+      await writeFile(join(clientDir, 'data'), 'data');
+      await writeFile(join(clientDir, 'report.v1-beta'), 'report');
+      await writeFile(join(clientDir, 'feed.json'), '{}');
+      const headers = new Headers({ 'X-Route': 'yes' });
+      const routeToHeaders = new Map([
+        ['/tags/red/', { headers, route: { type: 'page' } }],
+        ['/data/', { headers, route: { type: 'endpoint' } }],
+        ['/report.v1-beta', { headers, route: { type: 'endpoint' } }],
+        ['/feed.json', { headers, route: { type: 'endpoint' } }],
+      ]) as unknown as RouteToHeaders;
+      const integration = bun();
+      await setUp(integration, {
+        config: createConfig({ trailingSlash: 'always' }),
+      });
+      await runHook(integration, 'astro:build:generated', { routeToHeaders });
+
+      await finishBuild(integration);
+
+      const manifest = await readManifest();
+      const paths = [
+        '/tags/red',
+        '/data',
+        '/data/',
+        '/report.v1-beta/',
+        '/feed.json',
+      ];
+      for (const path of paths) {
+        expect(manifest[path].headers['x-route'], path).toBe('yes');
+      }
+      expect(manifest).not.toHaveProperty(['/feed.json/']);
+    });
+
+    test('finds the file of an index page like Astro', async () => {
+      await mkdir(join(clientDir, 'blog'));
+      await writeFile(join(clientDir, 'blog', 'index.html'), 'Nested');
+      await writeFile(join(clientDir, 'blog.html'), 'Flat');
+      const cases = [
+        ['src/pages/blog/index.astro', 'project', 'blog/index.html'],
+        ['src/pages/blog.astro', 'project', 'blog.html'],
+        // Astro never treats an injected route as an index page.
+        ['node_modules/blog/index.astro', 'external', 'blog.html'],
+      ] as const;
+
+      for (const [entrypoint, origin, filePath] of cases) {
+        const route = { type: 'page', entrypoint, origin };
+        const routeToHeaders = new Map([
+          ['/blog', { headers: new Headers(), route }],
+        ]) as unknown as RouteToHeaders;
+        const integration = bun();
+        const config = createConfig();
+        await setUp(integration, {
+          config: { ...config, build: { ...config.build, format: 'preserve' } },
+        });
+        await runHook(integration, 'astro:build:generated', { routeToHeaders });
+
+        await finishBuild(integration);
+
+        const manifest = await readManifest();
+        expect(manifest['/blog'].filePath, entrypoint).toBe(filePath);
+      }
+    });
+
+    test('marks the error pages of all locales', async () => {
+      const routeToHeaders = new Map();
+      for (const locale of ['de', 'en-us', 'fr']) {
+        await mkdir(join(clientDir, locale));
+        await writeFile(join(clientDir, locale, '404.html'), 'Not found');
+        routeToHeaders.set(`/${locale}/404`, {
+          headers: new Headers(),
+          route: { type: 'page' },
+        });
+      }
+      const integration = bun();
+      await setUp(integration, {
+        config: createConfig({
+          i18n: { locales: ['de', 'en-US', { path: 'fr', codes: ['fr-CA'] }] },
+        }),
+      });
+      await runHook(integration, 'astro:build:generated', { routeToHeaders });
+
+      await finishBuild(integration);
+
+      const manifest = await readManifest();
+      expect(manifest['/de/404'].type).toBe('errorPage');
+      expect(manifest['/en-us/404'].type).toBe('errorPage');
+      expect(manifest['/fr/404'].type).toBe('errorPage');
     });
 
     test('writes nothing without a completed setup', async () => {

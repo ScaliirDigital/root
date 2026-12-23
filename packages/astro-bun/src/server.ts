@@ -10,6 +10,7 @@ import { buildImageCacheKey } from './cache/images.ts';
 import { buildForwardedKeySuffix, buildPageCacheKey } from './cache/pages.ts';
 import { createCacheServer } from './cache/serve.ts';
 import { resolveCompressed } from './compression/serve.ts';
+import { findStaticMatches } from './lookup.ts';
 import { decodePathname, findAdapterDir, isServableFile } from './paths.ts';
 import { applyForwardedHeaders, createProxyMatcher } from './proxies.ts';
 import type { AdapterOptions, CacheServer, ManifestEntry } from './types.ts';
@@ -183,6 +184,50 @@ const host =
       : 'localhost'
     : config.host);
 
+/** Answer with a file from the client directory or a redirect to its URL. */
+function serveStatic(
+  request: Request,
+  pathname: string,
+  search: string,
+): Response | undefined {
+  const match = findStaticMatches(staticManifest, pathname, config).find(
+    ({ filePath }) => isServableFile(clientDir, join(clientDir, filePath)),
+  );
+  if (!match) return undefined;
+
+  const { entry, redirectTo } = match;
+  const headers = new Headers(entry?.headers);
+  if (entry) headers.set(CACHE_HEADER, 'STATIC');
+
+  if (redirectTo) {
+    // The redirect may be cached as long as its target, and not forever.
+    const redirectHeaders = new Headers({
+      Location: `${redirectTo}${search}`,
+      'Cache-Control': headers.get('Cache-Control') ?? 'no-cache',
+      [CACHE_HEADER]: 'STATIC',
+    });
+    return new Response(null, { status: 301, headers: redirectHeaders });
+  }
+
+  if (entry && request.headers.get('if-none-match') === entry.headers.ETag) {
+    headers.delete('Content-Length');
+    headers.delete('Content-Type');
+    return new Response(null, { status: 304, headers });
+  }
+
+  const { path, encoding } = resolveCompressed(
+    clientDir,
+    join(clientDir, match.filePath),
+    request.headers.get('accept-encoding') ?? '',
+  );
+  if (encoding) {
+    headers.set('Content-Encoding', encoding);
+    headers.delete('Content-Length');
+  }
+  if (entry || encoding) headers.set('Vary', 'Accept-Encoding');
+  return new Response(Bun.file(path), { headers });
+}
+
 export const server = Bun.serve({
   port,
   hostname: host,
@@ -203,54 +248,9 @@ export const server = Bun.serve({
       return new Response('Bad Request', { status: 400 });
     }
 
-    const acceptEncoding = request.headers.get('accept-encoding') ?? '';
-
     if (request.method === 'GET' || request.method === 'HEAD') {
-      const meta = staticManifest.get(pathname);
-      if (meta) {
-        const fullPath = join(clientDir, meta.filePath);
-        if (isServableFile(clientDir, fullPath)) {
-          const headers = new Headers(meta.headers);
-          headers.set(CACHE_HEADER, 'STATIC');
-
-          if (request.headers.get('if-none-match') === meta.headers.ETag) {
-            headers.delete('Content-Length');
-            headers.delete('Content-Type');
-            return new Response(null, { status: 304, headers });
-          }
-
-          const { path: servePath, encoding } = resolveCompressed(
-            clientDir,
-            fullPath,
-            acceptEncoding,
-          );
-
-          if (encoding) {
-            headers.set('Content-Encoding', encoding);
-            headers.delete('Content-Length');
-          }
-          headers.set('Vary', 'Accept-Encoding');
-
-          return new Response(Bun.file(servePath), { status: 200, headers });
-        }
-      }
-
-      const fullPath = join(clientDir, pathname);
-      if (isServableFile(clientDir, fullPath)) {
-        const { path: servePath, encoding } = resolveCompressed(
-          clientDir,
-          fullPath,
-          acceptEncoding,
-        );
-
-        const headers = new Headers();
-        if (encoding) {
-          headers.set('Content-Encoding', encoding);
-          headers.set('Vary', 'Accept-Encoding');
-        }
-
-        return new Response(Bun.file(servePath), { headers });
-      }
+      const response = serveStatic(request, pathname, url.search);
+      if (response) return response;
     }
 
     if (!cacheServer || request.method !== 'GET') {

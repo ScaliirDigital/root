@@ -1,16 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import type {
   AstroAdapter,
   AstroConfig,
   AstroIntegration,
+  IntegrationResolvedRoute,
   RouteToHeaders,
 } from 'astro';
 import { compressStaticAssets } from './compression/index.ts';
-import { generateStaticManifest } from './manifest.ts';
+import { generateStaticManifest, type PrerenderedRoute } from './manifest.ts';
 import { createProxyMatcher } from './proxies.ts';
 import type { AdapterOptions } from './types.ts';
 
@@ -88,6 +89,26 @@ function checkWholeNumber(
   throw new Error(
     `Invalid value ${inspect(value)} for the astro-bun option "${name}". Use a whole number from ${min} to ${max}.`,
   );
+}
+
+function removeTrailingSlash(path: string): string {
+  return path.endsWith('/') ? path.slice(0, -1) : path;
+}
+
+/** Whether Astro sees a file extension, and so never appends a slash. */
+function hasFileExtension(path: string): boolean {
+  return /\/[^/]+\.\w+$/.test(path);
+}
+
+/**
+ * Whether Astro treats a route as an index page. Astro does not pass on its own
+ * `isIndex`, which is only set for index files in the pages directory.
+ */
+function isIndexRoute({
+  entrypoint,
+  origin,
+}: IntegrationResolvedRoute): boolean {
+  return origin === 'project' && parse(entrypoint).name === 'index';
 }
 
 export default function bun(
@@ -183,6 +204,8 @@ export default function bun(
           server: '.',
           adapterDir: relativeAdapterDir,
           assets: doneConfig.build.assets,
+          base: removeTrailingSlash(doneConfig.base),
+          trailingSlash: doneConfig.trailingSlash,
           staticCacheControl,
           imageEndpointRoute: doneConfig.image.endpoint.route.startsWith('/')
             ? doneConfig.image.endpoint.route
@@ -217,27 +240,37 @@ export default function bun(
         );
         await mkdir(adapterDir, { recursive: true });
 
-        let serializedRouteHeaders:
-          | Record<string, Record<string, string>>
-          | undefined;
-        if (routeToHeaders && routeToHeaders.size > 0) {
-          serializedRouteHeaders = {};
-          for (const [route, payload] of routeToHeaders) {
-            const headers: Record<string, string> = {};
-            payload.headers.forEach((value, key) => {
-              headers[key] = value;
-            });
-            serializedRouteHeaders[route] = headers;
+        const routes: PrerenderedRoute[] = [];
+        const slashEndpoints: string[] = [];
+        for (const [pathname, { headers, route }] of routeToHeaders ?? []) {
+          // Astro ends the paths of dynamic routes with a slash for `always`.
+          const path = removeTrailingSlash(pathname) || '/';
+          const isPage = route.type !== 'endpoint';
+          routes.push({
+            path,
+            isPage,
+            isIndex: isIndexRoute(route),
+            headers: Object.fromEntries(headers),
+          });
+          if (
+            config.trailingSlash === 'always' &&
+            !isPage &&
+            !hasFileExtension(path)
+          ) {
+            slashEndpoints.push(path);
           }
         }
 
-        await generateStaticManifest(
+        await generateStaticManifest({
           clientDir,
-          adapterDir,
-          config.build.assets,
-          serializedRouteHeaders,
+          outDir: adapterDir,
+          assetsPrefix: config.build.assets,
           staticCacheControl,
-        );
+          format: config.build.format,
+          routes,
+          slashEndpoints,
+          locales: config.i18n?.locales,
+        });
 
         if (compress) {
           const start = performance.now();
