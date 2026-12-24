@@ -1,0 +1,23 @@
+name: Test Rust package
+description: Run Clippy and the tests of a Rust package in the Rust dev shell
+
+inputs:
+  package:
+    description: Package directory relative to the repository root
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Nix
+      uses: ./.github/actions/nix-install # zizmor: ignore[self-repository]
+
+    - name: Run Clippy
+      shell: bash
+      working-directory: ${{ inputs.package }}
+      run: nix develop .#rust --command cargo clippy --locked --all-targets -- -D warnings
+
+    - name: Run tests
+      shell: bash
+      working-directory: ${{ inputs.package }}
+      run: nix develop .#rust --command cargo test --locked
