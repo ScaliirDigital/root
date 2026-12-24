@@ -1,0 +1,22 @@
+name: Test TypeScript package
+description: Install workspace dependencies and run the tests of a TypeScript package in the web dev shell
+
+inputs:
+  package:
+    description: Package directory relative to the repository root
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Nix
+      uses: ./.github/actions/nix-install # zizmor: ignore[self-repository]
+
+    - name: Install dependencies
+      shell: bash
+      run: nix develop .#web --command bun install --frozen-lockfile
+
+    - name: Run tests
+      shell: bash
+      working-directory: ${{ inputs.package }}
+      run: nix develop .#web --command bun test

@@ -37,6 +37,10 @@ jobs:
           filters: |
             astro-bun:
               - 'packages/astro-bun/**'
+              - 'flake.lock'
+            document:
+              - 'packages/document/**'
+              - 'flake.lock'
 
       - id: resolve
         name: Resolve test plan
@@ -71,17 +75,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Bun
-        if: matrix.package != 'none'
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Test TypeScript package
+        if: matrix.package == 'astro-bun'
+        uses: ./.github/actions/test-typescript # zizmor: ignore[self-repository]
         with:
-          bun-version: '1.4.5'
+          package: packages/${{ matrix.package }}
 
-      - name: Install dependencies
-        if: matrix.package != 'none'
-        run: bun install --frozen-lockfile
-
-      - name: Run tests
-        if: matrix.package != 'none'
-        run: bun test
-        working-directory: packages/${{ matrix.package }}
+      - name: Test Rust package
+        if: matrix.package == 'document'
+        uses: ./.github/actions/test-rust # zizmor: ignore[self-repository]
+        with:
+          package: packages/${{ matrix.package }}
