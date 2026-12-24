@@ -25,6 +25,12 @@
     rustfs
   ];
 
+  typstPackages = with pkgs; [
+    typst
+    typstyle
+    tinymist
+  ];
+
   webPackages = with pkgs; [
     nodejs
     bun
@@ -78,6 +84,40 @@ in {
         "cargo clippy --version"
         "cargo llvm-cov --version"
         "rustfs --version"
+      ];
+
+      hosts = [
+        "index.crates.io"
+        "static.crates.io"
+      ];
+
+      prefetch = [
+        "cargo fetch --locked"
+      ];
+
+      verify = {
+        fix = "cargo fmt";
+        format = "cargo fmt --check";
+        lint = "cargo clippy --all-targets -- -D warnings";
+        test = "cargo test";
+      };
+    };
+  };
+
+  document = shell {
+    packages = devPackages ++ rustPackages ++ typstPackages ++ testPackages;
+    env = rustEnv;
+
+    passthru = {
+      probes = [
+        "cargo --version"
+        "cargo fmt --version"
+        "cargo clippy --version"
+        "cargo llvm-cov --version"
+        "rustfs --version"
+        "typst --version"
+        "typstyle --version"
+        "tinymist --version"
       ];
 
       workdirs = ["packages/document"];
@@ -160,7 +200,7 @@ in {
   };
 
   default = shell {
-    packages = devPackages ++ rustPackages ++ testPackages ++ webPackages ++ releasePackages ++ actionsPackages;
+    packages = devPackages ++ rustPackages ++ typstPackages ++ testPackages ++ webPackages ++ releasePackages ++ actionsPackages;
     env = rustEnv;
 
     shellHook = ''
