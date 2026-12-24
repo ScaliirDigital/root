@@ -1,0 +1,12 @@
+name: Install Nix
+description: Install the pinned Nix version with flakes enabled
+
+runs:
+  using: composite
+  steps:
+    - name: Install Nix
+      uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6
+      with:
+        installer-version: '2.35.4'
+        extra-conf: |
+          experimental-features = nix-command flakes
