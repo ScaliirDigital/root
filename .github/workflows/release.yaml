@@ -52,11 +52,7 @@ jobs:
           git merge-base --is-ancestor "$RELEASE_SHA" origin/main
 
       - name: Install Nix
-        uses: NixOS/nix-installer-action@62c1943b776c509394b550f3f983adc14e9212d6
-        with:
-          installer-version: '2.35.4'
-          extra-conf: |
-            experimental-features = nix-command flakes
+        uses: ./.github/actions/nix-install # zizmor: ignore[self-repository]
 
       - name: Generate App Token
         id: app-token
