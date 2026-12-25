@@ -552,7 +552,7 @@ mod tests {
     #[tokio::test]
     async fn exhausted_worker_is_not_returned_to_pool() {
         let directory = tempfile::tempdir().expect("temporary directory");
-        let executable = stand_in(&directory);
+        let executable = idle_worker(&directory);
 
         let mut worker = Worker::spawn(&executable).expect("spawn worker");
         worker.jobs = MAX_JOBS_PER_WORKER;
@@ -666,33 +666,37 @@ mod tests {
     /// and spawns itself. Never `/bin/cat` either: it rejects the argument and
     /// its complaint lands in the test output, because worker stderr is
     /// inherited on purpose.
-    fn stand_in(directory: &tempfile::TempDir) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = directory.path().join("stand-in");
-
-        std::fs::write(&path, "#!/bin/sh\nexec cat > /dev/null\n").expect("write stand-in");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make stand-in executable");
-
-        path
+    fn idle_worker(directory: &tempfile::TempDir) -> PathBuf {
+        executable(directory, "#!/bin/sh\nexec cat > /dev/null\n")
     }
 
-    fn successful_stand_in(directory: &tempfile::TempDir) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = directory.path().join("successful-stand-in");
-
-        std::fs::write(
-            &path,
+    fn successful_worker(directory: &tempfile::TempDir) -> PathBuf {
+        executable(
+            directory,
             "#!/bin/sh\n\
      dd bs=1 count=5 of=/dev/null 2>/dev/null\n\
      printf '\\026\\000\\000\\000{\"Ok\":{\"warnings\":[]}}\\003\\000\\000\\000pdf'\n",
         )
-        .expect("write successful stand-in");
+    }
 
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make successful stand-in executable");
+    /// `cp` creates the file, not this process: a child that another test forks
+    /// meanwhile would inherit the file while it is open for writing, and
+    /// starting it would fail with "Text file busy".
+    fn executable(directory: &tempfile::TempDir, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let source = directory.path().join("source");
+        let path = directory.path().join("stand-in");
+
+        std::fs::write(&source, script).expect("write script");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755))
+            .expect("make script executable");
+
+        let status = std::process::Command::new("cp")
+            .args([&source, &path])
+            .status()
+            .expect("run cp");
+        assert!(status.success());
 
         path
     }
@@ -703,7 +707,7 @@ mod tests {
 
         let pool = Pool::new(
             NonZeroUsize::new(1).expect("one is non-zero"),
-            successful_stand_in(&directory),
+            successful_worker(&directory),
         );
 
         let document = compile_on(
@@ -892,7 +896,7 @@ mod tests {
 
         let pool = Pool::new(
             NonZeroUsize::new(1).expect("one is non-zero"),
-            stand_in(&directory),
+            idle_worker(&directory),
         );
 
         pool.warmup().expect("warm the pool");
