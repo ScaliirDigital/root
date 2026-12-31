@@ -5,11 +5,13 @@ on:
   push:
     branches:
       - main
+    paths:
+      - packages/*/CHANGELOG.md
   workflow_dispatch:
     inputs:
       sha:
-        description: Merged release commit to publish again
-        required: true
+        description: Release commit SHA (empty updates release PRs)
+        required: false
         type: string
 
 concurrency:
@@ -21,9 +23,12 @@ permissions:
   contents: read
 
 jobs:
-  update:
-    name: Update
-    if: github.repository == 'ScaliirDigital/root'
+  prepare:
+    name: Prepare
+    if: >-
+      github.repository == 'ScaliirDigital/root' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || inputs.sha != '')
     runs-on: ubuntu-24.04
 
     permissions:
@@ -31,7 +36,8 @@ jobs:
       pull-requests: write
 
     outputs:
-      releases: ${{ steps.release.outputs.releases }}
+      package: ${{ fromJSON(steps.release.outputs.releases || '[]')[0].package }}
+      release: ${{ toJSON(fromJSON(steps.release.outputs.releases || '[]')[0]) }}
 
     steps:
       - name: Checkout
@@ -63,23 +69,62 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Update releases
+      - name: Prepare releases
         id: release
         uses: ./.github/actions/release-update # zizmor: ignore[self-repository]
         with:
-          update-pull-requests: ${{ github.event_name == 'push' }}
+          update-pull-requests: false
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+
+  update:
+    name: Update
+    if: >-
+      github.repository == 'ScaliirDigital/root' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.sha == ''
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: ./.github/actions/nix-install # zizmor: ignore[self-repository]
+
+      - name: Generate App Token
+        id: app-token
+        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Update release pull requests
+        uses: ./.github/actions/release-update # zizmor: ignore[self-repository]
+        with:
+          update-pull-requests: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
 
   publish:
-    name: Publish ${{ matrix.release.package }}
-    needs: update
+    name: ${{ needs.prepare.outputs.package && format('Publish {0}', needs.prepare.outputs.package) || 'Publish' }}
+    needs: prepare
     if: >-
       !cancelled() &&
       github.repository == 'ScaliirDigital/root' &&
-      needs.update.outputs.releases != '' &&
-      needs.update.outputs.releases != '[]'
+      needs.prepare.outputs.package != ''
 
     permissions:
       contents: write
@@ -87,13 +132,8 @@ jobs:
       attestations: write
       packages: write
 
-    strategy:
-      fail-fast: false
-      matrix:
-        release: ${{ fromJSON(needs.update.outputs.releases) }}
-
     uses: ./.github/workflows/publish.yaml # zizmor: ignore[self-repository]
     with:
-      release: ${{ toJSON(matrix.release) }}
+      release: ${{ needs.prepare.outputs.release }}
     secrets:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
