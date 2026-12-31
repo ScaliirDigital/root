@@ -101,7 +101,7 @@ jobs:
           package: ${{ fromJSON(inputs.release).path }}
 
   build:
-    name: Build ${{ matrix.architecture }}
+    name: Build
     if: >-
       github.repository == 'ScaliirDigital/root' &&
       (
