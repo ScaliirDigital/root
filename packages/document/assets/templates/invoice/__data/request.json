@@ -1,4 +1,5 @@
 {
+  "document": { "type": "invoice", "profile": "en16931" },
   "lang": "de",
   "has_xml": false,
   "data": {
@@ -7,7 +8,7 @@
     "due": "2026-08-13",
     "currency": "EUR",
     "period": { "from": "2026-07-01", "to": "2026-07-31" },
-    "buyer": {
+    "customer": {
       "name": "An Unusually Long Company Name & Partners Ltd",
       "address": {
         "street": "123a Example Road",

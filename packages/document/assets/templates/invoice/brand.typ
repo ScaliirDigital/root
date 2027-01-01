@@ -18,7 +18,7 @@
   lines.filter(line => line != none).join(linebreak())
 }
 
-#let base(title: none, seller: (:), payment: (:), strings: (:), lang: "de", body) = {
+#let base(title: none, business: (:), payment: (:), strings: (:), lang: "de", body) = {
   set page(
     paper: "a4",
     margin: (x: 22mm, top: 24mm, bottom: 42mm),
@@ -35,12 +35,12 @@
         align: (left, left, left),
 
         footer_column(
-          seller.name,
+          business.name,
           (
-            seller.address.street,
-            seller.address.postcode + " " + seller.address.city,
-            if "vat_id" in seller {
-              strings.vat_id + " " + seller.vat_id
+            business.address.street,
+            business.address.postcode + " " + business.address.city,
+            if "vat_id" in business {
+              strings.vat_id + " " + business.vat_id
             },
           ),
         ),
@@ -48,8 +48,8 @@
         footer_column(
           strings.contact,
           (
-            seller.at("email", default: none),
-            seller.at("phone", default: none),
+            business.at("email", default: none),
+            business.at("phone", default: none),
           ),
         ),
 
@@ -77,33 +77,32 @@
   body
 }
 
-// The logo is a bundle asset, not invoice data: the template knows its own
-// files, and a path in the data would be a way to reference something outside
-// the bundle.
-#let letterhead(seller) = {
-  image("logo.svg", height: 16mm)
+// The logo belongs to the brand, not to the invoice data: its path is fixed, and
+// a path in the data would be a way to reference something outside the bundle.
+#let letterhead(business) = {
+  image("../../brand/logo.svg", height: 16mm)
   v(4pt)
 
   text(size: 8.5pt, fill: colors.muted)[
     #underline(stroke: 0.4pt + colors.muted, offset: 2pt)[
-      #seller.name · #seller.address.street · #seller.address.postcode #seller.address.city
+      #business.name · #business.address.street · #business.address.postcode #business.address.city
     ]
   ]
 
   v(8pt)
 }
 
-#let recipient_block(buyer) = {
+#let recipient_block(customer) = {
   v(10pt)
 
   text(size: 10pt)[
-    #buyer.name
+    #customer.name
     #linebreak()
-    #buyer.address.street
+    #customer.address.street
     #linebreak()
-    #buyer.address.postcode #buyer.address.city
+    #customer.address.postcode #customer.address.city
     #linebreak()
-    #buyer.address.country
+    #customer.address.country
   ]
 }
 

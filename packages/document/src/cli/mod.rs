@@ -1,3 +1,4 @@
+mod brand;
 mod compile;
 mod styles;
 mod template;
@@ -24,6 +25,7 @@ enum Command {
 Examples:
   document compile example/main.typ
   document compile example/main.typ --output example.pdf
+  document compile documents/sales/invoice/main.typ --brand documents/brand
 ")]
     Compile {
         /// Typst entrypoint.
@@ -32,6 +34,16 @@ Examples:
         /// Output PDF path. Defaults to the input with a .pdf extension.
         #[arg(short, long)]
         output: Option<PathBuf>,
+
+        /// Brand directory to use instead of the one `template.json` names.
+        #[arg(long, value_name = "DIRECTORY")]
+        brand: Option<PathBuf>,
+    },
+
+    /// Create, check, and publish the identity and the logo that templates share.
+    Brand {
+        #[command(subcommand)]
+        command: brand::Command,
     },
 
     /// Validate and publish document templates.
@@ -64,7 +76,12 @@ Examples:
 
 pub fn run() -> ExitCode {
     match Cli::parse().command {
-        Command::Compile { input, output } => with_pool(|| compile::run(input, output)),
+        Command::Compile {
+            input,
+            output,
+            brand,
+        } => with_pool(|| compile::run(input, output, brand.as_deref())),
+        Command::Brand { command } => brand::run(command),
         Command::Template { command } => with_pool(|| template::run(command)),
 
         // `serve` owns the pool end to end, including shutdown.

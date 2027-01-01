@@ -78,7 +78,10 @@ pub fn router(state: ServerState) -> Router {
         .route("/templates", get(events::list_templates))
         .route("/templates/{id}", post(events::publish_template))
         .route("/templates/{id}/{version}", get(events::get_template))
-        .route("/templates/{id}/{version}/render", post(events::render));
+        .route("/templates/{id}/{version}/render", post(events::render))
+        .route("/brands", get(events::list_brands))
+        .route("/brands/{id}", post(events::publish_brand))
+        .route("/brands/{id}/{version}", get(events::get_brand));
 
     if let Some(token) = auth_token() {
         api = api.layer(from_fn_with_state(
@@ -133,13 +136,13 @@ async fn bootstrap(listen: &str) -> Result<(), String> {
         .map_err(|error| format!("storage unavailable: {error}"))?;
 
     // The index has to exist before the port opens: a request arriving against
-    // an empty index would answer 404 for a template that is actually there.
-    let templates = storage
+    // an empty index would answer 404 for a version that is actually there.
+    let versions = storage
         .load()
         .await
-        .map_err(|error| format!("template index unreadable: {error}"))?;
+        .map_err(|error| format!("storage index unreadable: {error}"))?;
 
-    tracing::info!(templates, "template index loaded");
+    tracing::info!(versions, "storage index loaded");
 
     let state = ServerState {
         storage: Arc::new(storage),
@@ -194,7 +197,7 @@ async fn serve(listen: &str) -> Result<(), RuntimeError> {
     result
 }
 
-/// Where templates and archived documents live.
+/// Where templates, brands and archived documents live.
 ///
 /// A bucket wins when configured, then a data directory, otherwise memory. A
 /// bucket that *is* configured but unreachable is a hard failure: starting up

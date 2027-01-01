@@ -1,4 +1,4 @@
-//! Template storage: append-only, versioned.
+//! Template and brand storage: append-only, versioned.
 //!
 //! "Immutable" does not mean "static". Publishing is a runtime API -- you can
 //! upload a new layout at three in the morning without a deploy. What is
@@ -15,6 +15,7 @@
 //!
 //!   `templates/{id}/files/{content_hash}/{path`}   file content, deduplicated
 //!   templates/{id}/{version}/manifest.json       written last, the commit point
+//!   `brands/{id}/`                                 the same two, for a brand
 //!   `artifacts/{id}/{version}/{pdf_hash}.pdf`      archived renders
 //!
 //! Files go under their content hash rather than under the version, because the
@@ -32,6 +33,7 @@ pub mod s3;
 
 use std::{
     collections::BTreeMap,
+    fmt,
     num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -57,18 +59,49 @@ const MAX_ATTEMPTS: u32 = 8;
 // What a version is
 // ---------------------------------------------------------------------------
 
+/// Names what is versioned. A template and a brand may share an ID, so the kind
+/// is part of the key, and it stays visible as the name of the JSON field.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Id {
+    #[serde(rename = "template_id")]
+    Template(String),
+    #[serde(rename = "brand_id")]
+    Brand(String),
+}
+
+impl Id {
+    fn directory(&self) -> String {
+        match self {
+            Self::Template(id) => format!("templates/{id}"),
+            Self::Brand(id) => format!("brands/{id}"),
+        }
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Template(id) => write!(f, "template `{id}`"),
+            Self::Brand(id) => write!(f, "brand `{id}`"),
+        }
+    }
+}
+
 /// What makes a version.
 ///
 /// Written last during a publish, so its existence means the files are
 /// complete: an object store has no transaction, and this is the only atomic
-/// switch available. Everything here is either assigned (the version) or comes
-/// from outside the file set (the fixture, the renderer) -- none of it can be
-/// derived from the content, which is why content addressing alone is not
-/// enough.
+/// switch available. The version is assigned and the renderer comes from
+/// outside the file set -- neither can be derived from the content, which is
+/// why content addressing alone is not enough.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
-    pub template_id: String,
+    #[serde(flatten)]
+    pub id: Id,
     pub version: Version,
+
+    /// Where a template's compilation starts. A brand has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub entrypoint: String,
 
     /// Hash over the whole file set. Doubles as the directory the files live
@@ -78,8 +111,6 @@ pub struct Manifest {
     /// Path -> hash. Carries the check on load and records which objects
     /// belong to this version.
     pub files: BTreeMap<String, String>,
-
-    pub fixture: serde_json::Value,
 
     /// The build that produced this version. Cannot be reconstructed
     /// afterwards, and without it a stored document cannot be defended later.
@@ -94,14 +125,9 @@ impl Manifest {
     /// Hashes each file separately: the bundle hash proves the set is intact,
     /// the per-file hashes say which object went wrong when it is not.
     #[must_use]
-    pub fn new(
-        template_id: &str,
-        version: Version,
-        files: &Files,
-        fixture: serde_json::Value,
-    ) -> Self {
+    pub fn new(id: &Id, version: Version, files: &Files) -> Self {
         Self {
-            template_id: template_id.to_owned(),
+            id: id.clone(),
             version,
             entrypoint: files.entrypoint.clone(),
             content_hash: files.hash().to_string(),
@@ -110,7 +136,6 @@ impl Manifest {
                 .iter()
                 .map(|(path, bytes)| (path.clone(), blake3::hash(bytes).to_hex().to_string()))
                 .collect(),
-            fixture,
             renderer: RENDERER.to_owned(),
             created_at: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
@@ -119,7 +144,7 @@ impl Manifest {
     }
 }
 
-/// One published version, without its fixture or file list.
+/// One published version, without its file list.
 ///
 /// Enough to recognise and compare a version -- the content hash is what a
 /// caller matches against a local bundle. The full manifest is one request
@@ -143,7 +168,7 @@ pub struct VersionSummary {
 /// dominate the response time.
 pub struct Storage {
     objects: Arc<dyn ObjectStore>,
-    index: RwLock<BTreeMap<(String, Version), Manifest>>,
+    index: RwLock<BTreeMap<(Id, Version), Manifest>>,
     cache: Mutex<LruCache<String, Arc<Files>>>,
 }
 
@@ -190,8 +215,9 @@ impl Storage {
     /// [`StorageError::Corrupt`] for an unreadable manifest,
     /// [`StorageError::Backend`] if listing fails.
     pub async fn load(&self) -> Result<usize, StorageError> {
-        let prefix = ObjectPath::from("templates");
-        let mut listing = self.objects.list(Some(&prefix));
+        let templates = self.objects.list(Some(&ObjectPath::from("templates")));
+        let brands = self.objects.list(Some(&ObjectPath::from("brands")));
+        let mut listing = templates.chain(brands);
         let mut index = BTreeMap::new();
 
         while let Some(object) = listing.next().await {
@@ -209,11 +235,17 @@ impl Storage {
                     source,
                 })?;
 
-            index.insert((manifest.template_id.clone(), manifest.version), manifest);
+            index.insert((manifest.id.clone(), manifest.version), manifest);
         }
 
         let count = index.len();
-        *self.index.write().expect("index lock poisoned") = index;
+
+        // Added, not replaced: a publish that finished after the listing is
+        // already in the index and would disappear from it.
+        self.index
+            .write()
+            .expect("index lock poisoned")
+            .extend(index);
 
         Ok(count)
     }
@@ -227,34 +259,36 @@ impl Storage {
     ///
     /// [`StorageError::Backend`] on write failure, [`StorageError::Contention`] if
     /// the version number could not be claimed.
-    pub async fn publish(
-        &self,
-        template_id: &str,
-        files: &Files,
-        fixture: serde_json::Value,
-    ) -> Result<Version, StorageError> {
+    pub async fn publish(&self, id: &Id, files: &Files) -> Result<Version, StorageError> {
         let content_hash = files.hash().to_string();
 
         // Checked before writing: the other order would cost a bundle per retry.
-        if let Some(version) = self.find_by_hash(template_id, &content_hash) {
+        if let Some(version) = self.find_by_hash(id, &content_hash) {
             return Ok(version);
         }
 
         // Files first. Orphaned objects after an abort are harmless -- without a
         // manifest nobody sees them. A manifest without its files would not be,
         // which is why the order is never reversed.
-        self.put_files(template_id, &content_hash, files).await?;
+        self.put_files(id, &content_hash, files).await?;
 
         for _ in 0..MAX_ATTEMPTS {
-            let version = self.next_version(template_id);
-            let manifest = Manifest::new(template_id, version, files, fixture.clone());
+            let version = self.next_version(id);
+
+            // Checked again, and after choosing the version: whoever stores the
+            // same content from here on takes this number first.
+            if let Some(existing) = self.find_by_hash(id, &content_hash) {
+                return Ok(existing);
+            }
+
+            let manifest = Manifest::new(id, version, files);
 
             let body = serde_json::to_vec(&manifest).expect("Manifest serialization is infallible");
 
             let result = self
                 .objects
                 .put_opts(
-                    &manifest_path(template_id, version),
+                    &manifest_path(id, version),
                     PutPayload::from(body),
                     PutMode::Create.into(),
                 )
@@ -265,7 +299,7 @@ impl Storage {
                     self.index
                         .write()
                         .expect("index lock poisoned")
-                        .insert((template_id.to_owned(), version), manifest);
+                        .insert((id.clone(), version), manifest);
 
                     return Ok(version);
                 }
@@ -277,31 +311,24 @@ impl Storage {
             }
         }
 
-        Err(StorageError::Contention(template_id.to_owned()))
+        Err(StorageError::Contention(id.clone()))
     }
 
     /// Loads a published version, fetching its files on first use.
     ///
     /// # Errors
     ///
-    /// [`StorageError::NotFound`] for an unknown template or version,
+    /// [`StorageError::NotFound`] for an unknown ID or version,
     /// [`StorageError::Tampered`] if stored bytes no longer match the manifest.
     pub async fn get(
         &self,
-        template_id: &str,
+        id: &Id,
         version: Version,
     ) -> Result<(Manifest, Arc<Files>), StorageError> {
+        let manifest = self.manifest(id, version)?;
+
         // Scoped so no lock is held across an await: the guards are std, not
         // tokio, and holding one over a network call would block the runtime.
-        let manifest = {
-            self.index
-                .read()
-                .expect("index lock poisoned")
-                .get(&(template_id.to_owned(), version))
-                .cloned()
-        }
-        .ok_or_else(|| StorageError::NotFound(template_id.to_owned(), version))?;
-
         let cached = {
             self.cache
                 .lock()
@@ -351,17 +378,17 @@ impl Storage {
 
     // -- reads served from the index, without touching the object store -------
 
-    /// Every template with its published versions, ascending.
+    /// Every template and brand with its published versions, ascending.
     ///
     /// Listing is a browsing operation and should not cost a round trip per
     /// caller.
     #[must_use]
-    pub fn list(&self) -> BTreeMap<String, Vec<VersionSummary>> {
-        let mut templates: BTreeMap<String, Vec<VersionSummary>> = BTreeMap::new();
+    pub fn list(&self) -> BTreeMap<Id, Vec<VersionSummary>> {
+        let mut published: BTreeMap<Id, Vec<VersionSummary>> = BTreeMap::new();
 
         for manifest in self.index.read().expect("index lock poisoned").values() {
-            templates
-                .entry(manifest.template_id.clone())
+            published
+                .entry(manifest.id.clone())
                 .or_default()
                 .push(VersionSummary {
                     version: manifest.version,
@@ -370,7 +397,7 @@ impl Storage {
                 });
         }
 
-        templates
+        published
     }
 
     /// The manifest for one version, without fetching its files.
@@ -380,23 +407,23 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// [`StorageError::NotFound`] for an unknown template or version.
-    pub fn manifest(&self, template_id: &str, version: Version) -> Result<Manifest, StorageError> {
+    /// [`StorageError::NotFound`] for an unknown ID or version.
+    pub fn manifest(&self, id: &Id, version: Version) -> Result<Manifest, StorageError> {
         self.index
             .read()
             .expect("index lock poisoned")
-            .get(&(template_id.to_owned(), version))
+            .get(&(id.clone(), version))
             .cloned()
-            .ok_or_else(|| StorageError::NotFound(template_id.to_owned(), version))
+            .ok_or_else(|| StorageError::NotFound(id.clone(), version))
     }
 
     #[must_use]
-    pub fn latest(&self, template_id: &str) -> Option<Version> {
+    pub fn latest(&self, id: &Id) -> Option<Version> {
         self.index
             .read()
             .expect("index lock poisoned")
             .keys()
-            .filter(|(id, _)| id == template_id)
+            .filter(|(published, _)| published == id)
             .map(|(_, version)| *version)
             .max()
     }
@@ -404,14 +431,12 @@ impl Storage {
     // -- internals ------------------------------------------------------------
     async fn put_files(
         &self,
-        template_id: &str,
+        id: &Id,
         content_hash: &str,
         files: &Files,
     ) -> Result<(), StorageError> {
         for (path, bytes) in &files.content {
-            let location = ObjectPath::from(format!(
-                "templates/{template_id}/files/{content_hash}/{path}"
-            ));
+            let location = file_path(id, content_hash, path);
 
             self.objects
                 .put(&location, PutPayload::from(bytes.clone()))
@@ -427,10 +452,7 @@ impl Storage {
         let mut content = BTreeMap::new();
 
         for (path, expected) in &manifest.files {
-            let location = ObjectPath::from(format!(
-                "templates/{}/files/{}/{path}",
-                manifest.template_id, manifest.content_hash
-            ));
+            let location = file_path(&manifest.id, &manifest.content_hash, path);
 
             let bytes = self.objects.get(&location).await?.bytes().await?;
             let actual = blake3::hash(&bytes).to_hex().to_string();
@@ -450,24 +472,26 @@ impl Storage {
         })
     }
 
-    fn find_by_hash(&self, template_id: &str, content_hash: &str) -> Option<Version> {
+    fn find_by_hash(&self, id: &Id, content_hash: &str) -> Option<Version> {
         self.index
             .read()
             .expect("index lock poisoned")
             .values()
-            .find(|manifest| {
-                manifest.template_id == template_id && manifest.content_hash == content_hash
-            })
+            .find(|manifest| manifest.id == *id && manifest.content_hash == content_hash)
             .map(|manifest| manifest.version)
     }
 
-    fn next_version(&self, template_id: &str) -> Version {
-        self.latest(template_id).map_or(1, |version| version + 1)
+    fn next_version(&self, id: &Id) -> Version {
+        self.latest(id).map_or(1, |version| version + 1)
     }
 }
 
-fn manifest_path(template_id: &str, version: Version) -> ObjectPath {
-    ObjectPath::from(format!("templates/{template_id}/{version}/manifest.json"))
+fn manifest_path(id: &Id, version: Version) -> ObjectPath {
+    ObjectPath::from(format!("{}/{version}/manifest.json", id.directory()))
+}
+
+fn file_path(id: &Id, content_hash: &str, path: &str) -> ObjectPath {
+    ObjectPath::from(format!("{}/files/{content_hash}/{path}", id.directory()))
 }
 
 fn create_local_directory(root: &Path) -> Result<(), StorageError> {
@@ -495,14 +519,14 @@ fn open_local_storage(root: &Path) -> Result<Storage, StorageError> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
-    #[error("template `{0}` version {1} not found")]
-    NotFound(String, Version),
+    #[error("{0} version {1} not found")]
+    NotFound(Id, Version),
 
     #[error("stored file `{path}` does not match its manifest hash")]
     Tampered { path: String },
 
-    #[error("could not claim a version for `{0}` after {MAX_ATTEMPTS} attempts")]
-    Contention(String),
+    #[error("could not claim a version for {0} after {MAX_ATTEMPTS} attempts")]
+    Contention(Id),
 
     #[error("manifest `{path}` is not readable")]
     Corrupt {

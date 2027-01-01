@@ -6,18 +6,13 @@
 
 // Two sources, two lifetimes.
 //
-// `fixture.json` is part of the template: the issuer's own details, fixed at
-// publish time and covered by the content hash. Moving offices means a new
-// version, which is what reproducing an old invoice requires.
+// The identity comes from the brand that `template.json` names. The XML is
+// generated from the same file, so the page and the XML cannot name different
+// businesses.
 //
 // The request is per document, injected by the host as an in-memory virtual
 // file. No fallback on purpose: missing or malformed data must fail here.
-//
-// The path is relative on purpose: an absolute one resolves against the Typst
-// project root, which is the bundle on the server but the surrounding
-// directory in an editor. The cost is that the entrypoint has to sit at the
-// bundle root -- from a subdirectory, `__data/` would be looked for there.
-#let issuer = json("fixture.json")
+#let identity = json("../../brand/identity.json")
 #let request = json("__data/request.json")
 #let data = request.data
 
@@ -25,13 +20,14 @@
   panic("render data is required")
 }
 
-// The XML half of a hybrid invoice, when one is sent. The XMP metadata that
-// declares what this attachment means is added after the render -- Typst
-// cannot write it.
+// The XML half of a hybrid invoice, when one is sent. The host supplies the
+// name of the attachment, because Typst derives it from a path and a reader only
+// finds `factur-x.xml`. The XMP metadata that declares what this attachment
+// means is added after the render -- Typst cannot write it.
 #if request.at("has_xml", default: false) {
   pdf.attach(
-    "factur-x.xml",
-    read("/__data/factur-x.xml", encoding: none),
+    request.attachment,
+    read("__data/factur-x.xml", encoding: none),
     relationship: "alternative",
     mime-type: "text/xml",
     description: "Factur-X invoice data",
@@ -65,8 +61,8 @@
   }
 }
 
-#require(issuer, ("seller",), where: "fixture")
-#require(data, ("number", "issued", "currency", "buyer", "lines", "totals"))
+#require(identity, ("business",), where: "identity")
+#require(data, ("number", "issued", "currency", "customer", "lines", "totals"))
 #assert(data.lines.len() > 0, message: "invoice must have at least one line")
 
 // ---------------------------------------------------------------------------
@@ -81,21 +77,21 @@
   parts.at(2) + "." + parts.at(1) + "." + parts.at(0)
 }
 
-// UNTDID 5305 `AE`: the buyer owes the VAT, so the invoice charges none.
+// UNTDID 5305 `AE`: the customer owes the VAT, so the invoice charges none.
 #let reverse_charge = data.totals.breakdown.any(entry => entry.category == "AE")
 
 // ---------------------------------------------------------------------------
 
 #show: base.with(
   title: strings.invoice + " " + data.number,
-  seller: issuer.seller,
-  payment: issuer.at("payment", default: (:)),
+  business: identity.business,
+  payment: identity.at("payment", default: (:)),
   strings: strings,
   lang: lang,
 )
 
-#letterhead(issuer.seller)
-#recipient_block(data.buyer)
+#letterhead(identity.business)
+#recipient_block(data.customer)
 
 #v(16pt)
 
@@ -174,7 +170,7 @@
   #text(size: 9pt, fill: colors.muted)[
     #strings.reverse_charge
     #linebreak()
-    #strings.recipient_vat_id: #data.buyer.vat_id
+    #strings.recipient_vat_id: #data.customer.vat_id
   ]
 ]
 

@@ -5,8 +5,9 @@
 //! tests cover the pieces, this covers the promises.
 
 use std::{
+    collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -53,6 +54,10 @@ fn temp() -> tempfile::TempDir {
     tempfile::tempdir().expect("failed to create temporary directory")
 }
 
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("temporary path is not valid utf-8")
+}
+
 fn init_template(parent: &Path, name: &str) -> PathBuf {
     let directory = parent.join(name);
 
@@ -61,6 +66,36 @@ fn init_template(parent: &Path, name: &str) -> PathBuf {
     assert_success(&output);
 
     directory
+}
+
+/// Reads one HTTP request to its end, including the body.
+fn read_request(stream: impl Read) {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("failed to read request header");
+
+        let line = line.trim_end();
+
+        if line.is_empty() {
+            break;
+        }
+
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().expect("invalid content length");
+        }
+    }
+
+    let mut body = vec![0; length];
+    reader
+        .read_exact(&mut body)
+        .expect("failed to read request body");
 }
 
 /// Starts one deliberately tiny HTTP server.
@@ -81,11 +116,9 @@ fn server(status: &str, body: &str) -> String {
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("failed to accept request");
 
-        let mut buffer = [0_u8; 16 * 1024];
-
-        // Reading once is enough for these tiny local requests. The response
-        // closes the connection, so reqwest does not wait for another request.
-        let _ = stream.read(&mut buffer);
+        // Closing a connection with unread data resets it, and the client may
+        // then report the reset instead of the response.
+        read_request(&stream);
 
         let response = format!(
             "HTTP/1.1 {status}\r\n\
@@ -300,6 +333,7 @@ fn a_missing_request_fails() {
     let output = run(document().args(["template", "check"]).arg(&directory));
 
     assert_failure(&output);
+    assert!(stderr(&output).contains("error: `__data/request.json`: "));
 }
 
 #[test]
@@ -398,6 +432,19 @@ fn hash_fails_for_a_missing_bundle() {
         .arg(temp.path().join("missing")));
 
     assert_failure(&output);
+}
+
+#[test]
+fn hash_refuses_a_missing_entrypoint() {
+    let temp = temp();
+    let directory = init_template(temp.path(), "hash");
+
+    fs::remove_file(directory.join("main.typ")).expect("failed to remove the entrypoint");
+
+    let output = run(document().args(["template", "hash"]).arg(&directory));
+
+    assert_failure(&output);
+    assert!(stderr(&output).contains("entrypoint `main.typ` is not part of the file set"));
 }
 
 // -----------------------------------------------------------------------------
@@ -526,6 +573,23 @@ fn publish_rejects_malformed_request_json() {
         .arg(&directory));
 
     assert_failure(&output);
+}
+
+#[test]
+fn publish_rejects_a_malformed_brand() {
+    for brand in ["acme", "acme@", "acme@latest", "@1"] {
+        let output = run(document().args([
+            "template",
+            "publish",
+            "invoice",
+            "./invoice",
+            "--brand",
+            brand,
+        ]));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains("expected `<id>@<version>`"));
+    }
 }
 
 #[test]
@@ -685,6 +749,20 @@ fn compile_uses_the_default_output_name() {
 
     assert_success(&output);
     assert!(temp.path().join("main.pdf").is_file());
+}
+
+/// Inside the template directory, `main.typ` has no directory of its own.
+#[test]
+fn compile_works_inside_the_template_directory() {
+    let temp = temp();
+    let directory = init_template(temp.path(), "inside");
+
+    let output = run(document()
+        .current_dir(&directory)
+        .args(["compile", "main.typ"]));
+
+    assert_success(&output);
+    assert!(directory.join("main.pdf").is_file());
 }
 
 #[test]
@@ -1160,8 +1238,234 @@ fn compile_reports_an_invalid_worker_count() {
     assert!(stderr(&output).contains("invalid DOCUMENT_WORKERS"));
 }
 
+/// `template init` with the invoice template and a brand.
+fn init_invoice(directory: &Path, brand: &Path) -> Command {
+    let mut command = document();
+
+    command
+        .args(["template", "init"])
+        .arg(directory)
+        .args(["--template", "invoice", "--brand"])
+        .arg(brand);
+
+    command
+}
+
+/// Every file below `directory` by its relative path.
+fn read_files(directory: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut directories = vec![directory.to_owned()];
+
+    while let Some(current) = directories.pop() {
+        for entry in fs::read_dir(current).expect("failed to read directory") {
+            let path = entry.expect("failed to read directory entry").path();
+
+            if path.is_dir() {
+                directories.push(path);
+            } else {
+                let name = path.strip_prefix(directory).expect("outside the directory");
+                files.insert(
+                    name.to_owned(),
+                    fs::read(&path).expect("failed to read file"),
+                );
+            }
+        }
+    }
+
+    files
+}
+
+fn repository_invoice() -> BTreeMap<PathBuf, Vec<u8>> {
+    read_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/templates/invoice"))
+}
+
+/// The repository has its brand two levels above the template.
 #[test]
-fn init_writes_the_invoice_template() {
+fn init_writes_the_invoice_template_of_the_repository() {
+    let temp = temp();
+    let directory = temp.path().join("documents/sales/invoice");
+    let brand = temp.path().join("documents/brand");
+
+    let output = run(&mut init_invoice(&directory, &brand));
+
+    assert_success(&output);
+    assert_eq!(read_files(&directory), repository_invoice());
+
+    // The invoice template is the one that has to stay valid. The first step
+    // creates the brand, which does not exist yet.
+    let publish = run_local_steps(&output, temp.path());
+
+    let directory = directory.display().to_string();
+    let brand = brand.display().to_string();
+    assert_eq!(
+        publish,
+        [
+            vec!["brand", "publish", "acme", &brand],
+            vec![
+                "template", "publish", "invoice", &directory, "--brand", "acme@1",
+            ],
+        ]
+    );
+}
+
+#[test]
+fn init_adapts_the_invoice_template_to_the_place_of_the_brand() {
+    let temp = temp();
+    let directory = temp.path().join("documents/invoice");
+    let brand = init_brand(temp.path(), "documents/brand");
+
+    assert_success(&run(&mut init_invoice(&directory, &brand)));
+
+    let expected: BTreeMap<_, _> = repository_invoice()
+        .into_iter()
+        .map(|(path, content)| {
+            let content = String::from_utf8(content).expect("a template file is not utf-8");
+            (
+                path,
+                content.replace("../../brand", "../brand").into_bytes(),
+            )
+        })
+        .collect();
+
+    assert_eq!(read_files(&directory), expected);
+
+    let output = run(document()
+        .arg("compile")
+        .arg(directory.join("main.typ"))
+        .arg("--output")
+        .arg(temp.path().join("out.pdf")));
+
+    assert_success(&output);
+}
+
+#[test]
+fn init_writes_the_same_brand_path_from_every_directory() {
+    let temp = temp();
+    let sales = temp.path().join("documents/sales");
+
+    fs::create_dir_all(&sales).expect("failed to create directory");
+
+    for (current_dir, directory, brand) in [
+        (temp.path(), "documents/sales/invoice", "./documents/brand"),
+        (&sales, "quote", "../brand"),
+    ] {
+        assert_success(&run(
+            init_invoice(Path::new(directory), Path::new(brand)).current_dir(current_dir)
+        ));
+    }
+
+    assert_eq!(
+        read_files(&sales.join("invoice")),
+        read_files(&sales.join("quote"))
+    );
+    assert_eq!(
+        fs::read_to_string(sales.join("invoice/template.json"))
+            .expect("failed to read template settings"),
+        "{\n  \"brand\": \"../../brand\"\n}\n"
+    );
+}
+
+/// The quote has to be escaped in `template.json` and in the Typst sources.
+#[cfg(unix)]
+#[test]
+fn init_escapes_the_name_of_the_brand() {
+    let temp = temp();
+    let directory = temp.path().join("documents/invoice");
+    let brand = init_brand(temp.path(), "documents/acme\"");
+
+    let output = run(init_invoice(&directory, &brand).arg("--compile"));
+
+    assert_success(&output);
+    assert!(directory.join("invoice.pdf").is_file());
+}
+
+#[test]
+fn init_refuses_a_brand_the_template_cannot_name() {
+    for (directory, brand) in [
+        ("documents/invoice", "documents/sales/brand"),
+        ("documents/invoice", "documents/invoice/brand"),
+        ("documents/brand/invoice", "documents/brand"),
+        ("documents/invoice", "documents/__data"),
+    ] {
+        let temp = temp();
+
+        let output = run(&mut init_invoice(
+            &temp.path().join(directory),
+            &temp.path().join(brand),
+        ));
+
+        assert_failure(&output);
+        assert!(
+            stderr(&output).contains(&format!("{brand}`: `brand` in `template.json` must lead"))
+        );
+        assert_eq!(read_files(temp.path()), BTreeMap::new());
+    }
+}
+
+#[test]
+fn init_writes_the_settings_of_a_minimal_template_with_a_brand() {
+    let temp = temp();
+    let directory = temp.path().join("documents/sales/quote");
+
+    let output = run(document()
+        .args(["template", "init"])
+        .arg(&directory)
+        .arg("--brand")
+        .arg(temp.path().join("documents/brand")));
+
+    assert_success(&output);
+
+    let mut expected = read_files(&init_template(temp.path(), "plain"));
+    expected.insert(
+        PathBuf::from("template.json"),
+        b"{\n  \"brand\": \"../../brand\"\n}\n".to_vec(),
+    );
+
+    assert_eq!(read_files(&directory), expected);
+}
+
+/// Runs the commands `template init` prints under `next:` through a shell, as
+/// a user would paste them. Those that need a server are not run: their
+/// arguments are returned as the shell splits them.
+fn run_local_steps(init: &Output, current_dir: &Path) -> Vec<Vec<String>> {
+    let printed = stdout(init);
+    let (_, steps) = printed
+        .split_once("next:\n")
+        .expect("init prints no next steps");
+
+    let (publish, local): (Vec<_>, Vec<_>) =
+        steps.lines().partition(|step| step.contains(" publish "));
+
+    let shell = |document: &str, step: &str| {
+        let output = run(Command::new("sh")
+            .current_dir(current_dir)
+            .env("EXE", EXE)
+            .arg("-c")
+            .arg(format!("document() {{ {document}; }}\n{step}")));
+
+        assert_success(&output);
+        output
+    };
+
+    for step in local {
+        shell(r#""$EXE" "$@""#, step);
+    }
+
+    assert!(current_dir.join("main.pdf").is_file());
+
+    publish
+        .into_iter()
+        .map(|step| {
+            stdout(&shell(r#"printf '%s\n' "$@""#, step))
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn init_requires_a_brand_for_the_invoice_template() {
     let temp = temp();
     let directory = temp.path().join("invoice");
 
@@ -1170,15 +1474,9 @@ fn init_writes_the_invoice_template() {
         .arg(&directory)
         .args(["--template", "invoice"]));
 
-    assert_success(&output);
-    assert!(directory.join("brand.typ").is_file());
-    assert!(directory.join("fixture.json").is_file());
-
-    // The invoice template is the one that has to stay valid.
-    let check = run(document().args(["template", "check"]).arg(&directory));
-
-    assert_success(&check);
-    assert!(stdout(&check).contains("PASSED"));
+    assert_failure(&output);
+    assert!(stderr(&output).contains("add `--brand <directory>`"));
+    assert!(!directory.exists());
 }
 
 #[test]
@@ -1187,7 +1485,7 @@ fn init_defaults_to_the_minimal_template() {
     let directory = init_template(temp.path(), "default");
 
     assert!(directory.join("main.typ").is_file());
-    assert!(!directory.join("fixture.json").exists());
+    assert!(!directory.join("brand.typ").exists());
 }
 
 #[test]
@@ -1200,4 +1498,493 @@ fn init_rejects_an_unknown_template() {
         .args(["--template", "definitely-not-a-template"]));
 
     assert_failure(&output);
+}
+
+// -----------------------------------------------------------------------------
+// Brand
+// -----------------------------------------------------------------------------
+
+fn init_brand(parent: &Path, name: &str) -> PathBuf {
+    let directory = parent.join(name);
+
+    assert_success(&run(document().args(["brand", "init"]).arg(&directory)));
+
+    directory
+}
+
+/// Reads and names the brand at `documents/brand`, two levels above.
+fn branded_template(parent: &Path) -> PathBuf {
+    let directory = parent.join("documents/sales/invoice");
+
+    fs::create_dir_all(directory.join("__data")).expect("failed to create template");
+    fs::write(directory.join("__data/request.json"), b"{}").expect("failed to write request");
+    fs::write(
+        directory.join("main.typ"),
+        "#json(\"../../brand/identity.json\").business.name\n#image(\"../../brand/logo.svg\")",
+    )
+    .expect("failed to write template");
+    name_brand(&directory, "../../brand");
+
+    directory
+}
+
+/// Writes `template.json` into `directory`.
+fn name_brand(directory: &Path, brand: &str) {
+    fs::write(
+        directory.join("template.json"),
+        serde_json::json!({ "brand": brand }).to_string(),
+    )
+    .expect("failed to write template settings");
+}
+
+/// Every command that reads a template. No server is running, so `publish` can
+/// only fail with the expected message if it checks before it uploads.
+fn template_commands(template: &Path) -> Vec<Command> {
+    let mut commands = Vec::new();
+
+    for args in [&["check"][..], &["hash"], &["publish", "invoice"]] {
+        let mut command = document();
+        command.arg("template").args(args).arg(template);
+        commands.push(command);
+    }
+
+    let mut compile = document();
+    compile.arg("compile").arg(template.join("main.typ"));
+    commands.push(compile);
+
+    commands
+}
+
+fn check_with_brand(template: &Path, brand: &Path) -> Output {
+    run(document()
+        .args(["template", "check"])
+        .arg(template)
+        .arg("--brand")
+        .arg(brand))
+}
+
+/// Breaks a fresh brand and returns what `template check` reports about it.
+fn brand_error(break_brand: impl FnOnce(&Path)) -> String {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+    break_brand(&brand);
+
+    let output = check_with_brand(&branded_template(temp.path()), &brand);
+
+    assert_failure(&output);
+    stderr(&output)
+}
+
+#[test]
+fn brand_init_refuses_to_replace_either_file() {
+    for (name, other) in [("identity.json", "logo.svg"), ("logo.svg", "identity.json")] {
+        let temp = temp();
+
+        fs::write(temp.path().join(name), "mine").expect("failed to write existing file");
+
+        let output = run(document().args(["brand", "init"]).arg(temp.path()));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains(&format!("{name} already exists")));
+        assert_eq!(
+            fs::read_to_string(temp.path().join(name)).expect("failed to read existing file"),
+            "mine"
+        );
+        assert!(!temp.path().join(other).exists());
+    }
+}
+
+#[test]
+fn brand_check_passes_for_a_valid_brand() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    let hash = run(document().args(["brand", "hash"]).arg(&brand));
+    assert_success(&hash);
+
+    let output = run(document().args(["brand", "check"]).arg(&brand));
+    assert_success(&output);
+    assert!(stdout(&output).contains(&format!(
+        "{} {} (2 files)",
+        brand.display(),
+        &stdout(&hash)[..12]
+    )));
+}
+
+/// No server is running, so the message proves that `publish` checks the brand
+/// before it uploads.
+#[test]
+fn an_invalid_brand_fails_every_command_that_reads_it() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    fs::write(brand.join("logo.svg"), "<html></html>").expect("failed to write logo");
+
+    for command in [&["check"][..], &["hash"], &["publish", "acme"]] {
+        let output = run(document().arg("brand").args(command).arg(&brand));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains("logo.svg`: not an SVG image"));
+    }
+}
+
+#[test]
+fn compile_renders_two_brands_with_one_template() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+    let first = init_brand(temp.path(), "first");
+    let second = init_brand(temp.path(), "second");
+
+    let identity =
+        fs::read_to_string(second.join("identity.json")).expect("failed to read identity");
+    fs::write(
+        second.join("identity.json"),
+        identity.replace("Example Company Ltd", "Another Company Ltd"),
+    )
+    .expect("failed to write identity");
+
+    for (brand, name) in [
+        (first, "Example Company Ltd"),
+        (second, "Another Company Ltd"),
+    ] {
+        let pdf = brand.with_extension("pdf");
+
+        assert_success(&run(document()
+            .arg("compile")
+            .arg(template.join("main.typ"))
+            .arg("--brand")
+            .arg(&brand)
+            .arg("--output")
+            .arg(&pdf)));
+
+        let text = lopdf::Document::load(&pdf)
+            .expect("failed to load pdf")
+            .extract_text(&[1])
+            .expect("failed to extract text");
+
+        assert!(text.contains(name), "expected `{name}`, page text:\n{text}");
+    }
+}
+
+#[test]
+fn check_accepts_a_brand_and_ignores_its_hidden_files() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    fs::write(brand.join(".DS_Store"), "ignored").expect("failed to write hidden file");
+
+    let output = check_with_brand(&branded_template(temp.path()), &brand);
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("PASSED"));
+}
+
+#[test]
+fn check_and_compile_read_the_brand_the_template_names() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+    let named = temp.path().join("documents/brand");
+    let other = init_brand(temp.path(), "other");
+    let files = read_files(&template);
+
+    let hash = run(document().args(["template", "hash"]).arg(&template));
+    assert_success(&hash);
+    let verdict = format!("PASSED  invoice {} (2 files,", &stdout(&hash)[..12]);
+
+    let check = || {
+        let mut command = document();
+        command.args(["template", "check"]).arg(&template);
+        command
+    };
+    let compile = || {
+        let mut command = document();
+        command
+            .arg("compile")
+            .arg(template.join("main.typ"))
+            .arg("--output")
+            .arg(temp.path().join("out.pdf"));
+        command
+    };
+
+    // First the directory is missing, then its logo is invalid.
+    for problem in ["brand`: ", "logo.svg`: not an SVG image"] {
+        for command in [&mut check(), &mut compile()] {
+            let output = run(command);
+
+            assert_failure(&output);
+            assert!(stderr(&output).contains(problem), "{}", stderr(&output));
+        }
+
+        let output = run(&mut check());
+
+        assert!(stderr(&output).contains("error: `../../brand"));
+        assert!(stdout(&output).contains("FAILED  invoice (1 errors)"));
+
+        let output = run(check().arg("--brand").arg(&other));
+
+        assert_success(&output);
+        assert!(stdout(&output).contains(&verdict));
+        assert_success(&run(compile().arg("--brand").arg(&other)));
+
+        if !named.exists() {
+            init_brand(temp.path(), "documents/brand");
+            fs::write(named.join("logo.svg"), "<html></html>").expect("failed to write logo");
+        }
+    }
+
+    fs::remove_dir_all(&named).expect("failed to remove brand");
+    init_brand(temp.path(), "documents/brand");
+
+    let output = run(&mut check());
+
+    assert_success(&output);
+    assert!(stdout(&output).contains(&verdict));
+    assert_success(&run(&mut compile()));
+    assert_eq!(read_files(&template), files);
+
+    // The place of the template is no part of its hash.
+    fs::rename(temp.path().join("documents"), temp.path().join("moved"))
+        .expect("failed to move documents");
+
+    let output = run(document()
+        .args(["template", "check"])
+        .arg(temp.path().join("moved/sales/invoice")));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains(&verdict));
+}
+
+#[test]
+fn a_misplaced_brand_is_refused_by_every_command() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+    let existing = init_brand(temp.path(), "documents/brand");
+    init_brand(temp.path(), "documents/sales/brand");
+    init_brand(temp.path(), "documents/__data");
+
+    for brand in [
+        path_str(&existing),
+        "../../sales/brand",
+        "./brand",
+        "..",
+        "../../__data",
+    ] {
+        name_brand(&template, brand);
+
+        let mut commands = template_commands(&template);
+
+        // The option replaces the brand, not the rule for its place.
+        for mut command in template_commands(&template) {
+            let arguments: Vec<_> = command.get_args().collect();
+
+            if arguments.contains(&"check".as_ref()) || arguments.contains(&"compile".as_ref()) {
+                command.arg("--brand").arg(&existing);
+                commands.push(command);
+            }
+        }
+
+        for command in &mut commands {
+            let output = run(command);
+
+            assert_failure(&output);
+            assert!(
+                stderr(&output)
+                    .contains(&format!("`{brand}`: `brand` in `template.json` must lead")),
+                "{command:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unknown_setting_is_refused_by_every_command() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+
+    init_brand(temp.path(), "documents/brand");
+    fs::write(
+        template.join("template.json"),
+        r#"{"brands":"../../brand"}"#,
+    )
+    .expect("failed to write template settings");
+
+    for command in &mut template_commands(&template) {
+        let output = run(command);
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains("template.json`: unknown field `brands`"));
+    }
+}
+
+/// Nothing is found by searching directories.
+#[test]
+fn a_brand_the_template_does_not_name_changes_nothing() {
+    let temp = temp();
+    let template = init_template(temp.path(), "documents/invoice");
+
+    let check_and_hash = || {
+        ["check", "hash"].map(|command| {
+            let output = run(document().args(["template", command]).arg(&template));
+
+            assert_success(&output);
+            stdout(&output)
+        })
+    };
+
+    let before = check_and_hash();
+    let brand = init_brand(temp.path(), "documents/brand");
+
+    assert_eq!(check_and_hash(), before);
+
+    let output = check_with_brand(&template, &brand);
+
+    assert_failure(&output);
+    assert!(stderr(&output).contains("the template names no brand: add `brand`"));
+}
+
+#[test]
+fn check_hints_at_the_missing_settings() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+
+    init_brand(temp.path(), "documents/brand");
+    fs::remove_file(template.join("template.json")).expect("failed to remove template settings");
+
+    let output = run(document().args(["template", "check"]).arg(&template));
+
+    assert_failure(&output);
+    assert!(stderr(&output).contains("to read a brand, add `brand` to `template.json`"));
+}
+
+/// The settings, the data, and every path start beside the entrypoint.
+#[test]
+fn check_reads_the_brand_and_the_data_of_a_nested_entrypoint() {
+    let temp = temp();
+    let template = temp.path().join("documents/invoice");
+    let source = template.join("src");
+
+    init_brand(temp.path(), "documents/brand");
+    init_brand(&template, "brand");
+    fs::create_dir_all(source.join("__data")).expect("failed to create template");
+    fs::write(
+        source.join("__data/request.json"),
+        r#"{"data":{"title":"Nested"}}"#,
+    )
+    .expect("failed to write request");
+    fs::write(
+        source.join("main.typ"),
+        "#json(\"__data/request.json\").data.title\n#image(\"../../brand/logo.svg\")",
+    )
+    .expect("failed to write template");
+
+    let check = || {
+        run(document()
+            .args(["template", "check"])
+            .arg(&template)
+            .args(["--entrypoint", "src/main.typ"]))
+    };
+
+    name_brand(&source, "../../brand");
+    assert_success(&check());
+
+    // Inside the template directory.
+    name_brand(&source, "../brand");
+    let output = check();
+
+    assert_failure(&output);
+    assert!(stderr(&output).contains("`../brand`: `brand` in `template.json` must lead"));
+}
+
+#[test]
+fn a_missing_brand_directory_fails() {
+    let error =
+        brand_error(|brand| fs::remove_dir_all(brand).expect("failed to remove brand directory"));
+
+    assert!(error.contains("brand`: "));
+}
+
+#[test]
+fn a_missing_brand_file_fails() {
+    for name in ["identity.json", "logo.svg"] {
+        let error = brand_error(|brand| {
+            fs::remove_file(brand.join(name)).expect("failed to remove brand file");
+        });
+
+        assert!(error.contains(&format!("{name}`: file is missing")));
+    }
+}
+
+#[test]
+fn a_malformed_identity_fails() {
+    let error = brand_error(|brand| {
+        fs::write(brand.join("identity.json"), "{ nope").expect("failed to write identity");
+    });
+
+    assert!(error.contains("identity.json`: key must be a string"));
+}
+
+#[test]
+fn an_invalid_identity_fails() {
+    let error = brand_error(|brand| {
+        let path = brand.join("identity.json");
+        let identity = fs::read_to_string(&path).expect("failed to read identity");
+
+        fs::write(path, identity.replace("\"DE\"", "\"Germany\""))
+            .expect("failed to write identity");
+    });
+
+    assert!(error.contains("identity.json`: `business.address.country` is not"));
+}
+
+#[test]
+fn a_logo_that_is_not_an_svg_image_fails() {
+    let error = brand_error(|brand| {
+        fs::write(brand.join("logo.svg"), "<html></html>").expect("failed to write logo");
+    });
+
+    assert!(error.contains("logo.svg`: not an SVG image"));
+}
+
+/// An empty directory, because reading the files alone would miss it.
+#[test]
+fn an_additional_brand_entry_fails() {
+    let error = brand_error(|brand| {
+        fs::create_dir(brand.join("fonts")).expect("failed to create directory");
+    });
+
+    assert!(error.contains("fonts`: a brand contains only the files"));
+
+    let error = brand_error(|brand| {
+        fs::rename(brand.join("identity.json"), brand.join("issuer.json"))
+            .expect("failed to rename identity");
+    });
+
+    assert!(error.contains("issuer.json`: a brand contains only the files"));
+}
+
+#[test]
+fn a_brand_file_over_the_size_limit_fails() {
+    let error = brand_error(|brand| {
+        fs::write(brand.join("logo.svg"), vec![b' '; 8 * 1024 * 1024 + 1])
+            .expect("failed to write logo");
+    });
+
+    assert!(error.contains("logo.svg` exceeds the per-file limit"));
+}
+
+/// The link leads to a valid logo, so only the link can be the reason.
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_a_brand_fails() {
+    let outside = temp();
+    let logo = outside.path().join("valid.svg");
+
+    let error = brand_error(|brand| {
+        fs::rename(brand.join("logo.svg"), &logo).expect("failed to move logo");
+        std::os::unix::fs::symlink(&logo, brand.join("logo.svg")).expect("failed to link logo");
+    });
+
+    assert!(error.contains("illegal virtual path"));
+    assert!(error.contains("logo.svg"));
 }
