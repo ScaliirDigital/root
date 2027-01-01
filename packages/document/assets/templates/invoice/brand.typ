@@ -77,11 +77,10 @@
   body
 }
 
-// The logo is a bundle asset, not invoice data: the template knows its own
-// files, and a path in the data would be a way to reference something outside
-// the bundle.
+// The logo belongs to the brand, not to the invoice data: its path is fixed, and
+// a path in the data would be a way to reference something outside the bundle.
 #let letterhead(seller) = {
-  image("logo.svg", height: 16mm)
+  image("/brand/logo.svg", height: 16mm)
   v(4pt)
 
   text(size: 8.5pt, fill: colors.muted)[

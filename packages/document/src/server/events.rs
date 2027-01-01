@@ -8,10 +8,11 @@
 //!                                           live reload in an editor, trying
 //!                                           things out. Arbitrarily dynamic.
 //!
-//!   POST /templates/{id}                    publish, gated by validation
+//!   POST /templates/{id}                    publish, gated by a test render
 //!   POST /templates/{id}/{version}/render   data only, against a published
-//!                                           template. Everything archived
-//!                                           goes here.
+//!                                           template and, if one is selected,
+//!                                           a published brand. Everything
+//!                                           archived goes here.
 //!
 //!   GET  /templates                         what is published
 //!   GET  /templates/{id}/{version}          the manifest of one version
@@ -32,21 +33,20 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    core::{self, DocumentSpec, Files, MAX_FILE_BYTES, MAX_FILES},
+    core::{self, DocumentSpec, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
     server::runtime::ServerState,
-    storage::{Id, Manifest, Version, VersionSummary},
+    storage::{Id, Manifest, StorageError, Version, VersionSummary},
 };
 
 // ---------------------------------------------------------------------------
 // Multipart intake
 //
 //   curl -X POST localhost:8080/templates/example \
-//     -F 'fixture=@assets/templates/example/fixture.json' \
-//     -F 'file=@assets/templates/example/main.typ' \
-//     -F 'file=@assets/templates/example/logo.png'
+//     -F 'fixture=@assets/templates/minimal/__data/request.json' \
+//     -F 'file=@assets/templates/minimal/main.typ'
 //
 // Fixed names carry the metadata, `file` repeats for content. The virtual path
 // comes from each part's filename, so `#import "brand.typ"` still resolves and
@@ -121,7 +121,7 @@ impl Form {
         Ok(Self { fields, files })
     }
 
-    fn json(&self, name: &str) -> Result<serde_json::Value, ErrorResponse> {
+    fn json<T: DeserializeOwned>(&self, name: &str) -> Result<T, ErrorResponse> {
         serde_json::from_slice(self.field(name)?)
             .map_err(|error| ErrorResponse::BadRequest(format!("field `{name}`: {error}")))
     }
@@ -178,16 +178,16 @@ pub async fn render_adhoc(
 // Publish
 // ---------------------------------------------------------------------------
 
-/// A template is uploaded together with the fixture it is compiled against.
+/// A template is uploaded together with an example render request.
 ///
-/// No fixture, no publish -- without sample data there is nothing to compile a
-/// template with. It serves only that check: the published version does not
-/// retain it.
+/// No fixture, no publish -- without sample data there is nothing to render a
+/// template with. It serves only that test: the published version retains
+/// neither the request nor the brand it selects.
 pub struct PublishRequest {
     pub files: Files,
-    /// Representative sample data. Should exercise the awkward cases: long
-    /// names, many line items, zero-rated items, reverse charge.
-    pub fixture: serde_json::Value,
+    /// The same shape a real render takes. Its data should exercise the awkward
+    /// cases: long names, many line items, zero-rated items, reverse charge.
+    pub fixture: PublishedRenderRequest,
 }
 
 impl<S: Send + Sync> FromRequest<S> for PublishRequest {
@@ -223,22 +223,35 @@ pub struct PublishResponse {
     pub warnings: Vec<String>,
 }
 
-/// Validate first, store only on success. Diagnostics come back either way, so
+/// Render first, store only on success. Diagnostics come back either way, so
 /// the caller can fix the template without guessing.
+///
+/// The test is the render a caller would get, but its PDF is dropped. The brand
+/// goes into a copy of the files, so it is neither hashed nor stored.
 pub async fn publish_template(
     State(state): State<ServerState>,
     Path(id): Path<String>,
     request: PublishRequest,
 ) -> (StatusCode, Json<PublishResponse>) {
-    let validation = core::validate_template(&request.files, &request.fixture, state.limits).await;
+    let rendered = render_files(&state, request.files.clone(), request.fixture).await;
+    let accepted = rendered.is_ok();
+
+    let (errors, warnings) = match rendered {
+        Ok(document) => (Vec::new(), document.warnings),
+        Err(core::Error::TemplateFailed { errors, warnings }) => (errors, warnings),
+        Err(core::Error::InvalidData(problems)) => (problems, Vec::new()),
+        Err(core::Error::InvalidFiles(message) | core::Error::Internal(message)) => {
+            (vec![message], Vec::new())
+        }
+    };
 
     let response = PublishResponse {
         id: Id::Template(id),
-        content_hash: validation.content_hash,
-        accepted: validation.accepted,
+        content_hash: request.files.hash().to_string(),
+        accepted,
         version: None,
-        errors: validation.errors,
-        warnings: validation.warnings,
+        errors,
+        warnings,
     };
 
     publish(&state, &request.files, response).await
@@ -297,8 +310,8 @@ async fn publish(
 // ---------------------------------------------------------------------------
 // Published render
 //
-// JSON, because nothing here is a file: the template is already stored, only
-// the data of this one document comes in.
+// JSON, because nothing here is a file: the template and the brand are already
+// stored, only the data of this one document comes in.
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -313,6 +326,18 @@ pub struct PublishedRenderRequest {
     /// about the result beyond it being a PDF.
     #[serde(default)]
     pub document: Option<DocumentSpec>,
+    /// The published brand the template reads as `/brand`.
+    ///
+    /// Absent for a template that needs none or contains its own.
+    #[serde(default)]
+    pub brand: Option<BrandVersion>,
+}
+
+/// The version is required: a render must not change when a brand does.
+#[derive(Deserialize)]
+pub struct BrandVersion {
+    pub id: String,
+    pub version: Version,
 }
 
 pub async fn render(
@@ -326,16 +351,7 @@ pub async fn render(
         .await
         .map_err(|error| ErrorResponse::NotFound(error.to_string()))?;
 
-    let document = core::render(
-        core::RenderRequest {
-            files: (*files).clone(),
-            data: request.data,
-            archival: request.archival,
-            document: request.document,
-        },
-        state.limits,
-    )
-    .await?;
+    let document = render_files(&state, (*files).clone(), request).await?;
 
     if document.archival {
         state
@@ -354,6 +370,45 @@ pub async fn render(
     //   - a receipt stored next to the PDF: data + template version + renderer
     //     build, so the document can be reproduced and defended later
     //   - for ZUGFeRD: the CII XML embedded as an attachment
+}
+
+/// Adds the selected brand to the template and renders.
+///
+/// Publishing and rendering share this path, so the test render at publish
+/// cannot accept what a real render refuses.
+async fn render_files(
+    state: &ServerState,
+    mut files: Files,
+    request: PublishedRenderRequest,
+) -> Result<RenderedDocument, core::Error> {
+    if let Some(BrandVersion { id, version }) = request.brand {
+        let source = format!("{id}@{version}");
+
+        let (_manifest, brand) =
+            state
+                .storage
+                .get(&Id::Brand(id), version)
+                .await
+                .map_err(|error| match error {
+                    StorageError::NotFound(..) => core::Error::InvalidData(vec![error.to_string()]),
+                    _ => core::Error::Internal(error.to_string()),
+                })?;
+
+        files
+            .insert_brand(&brand, std::path::Path::new(&source))
+            .map_err(|error| core::Error::InvalidData(vec![error.to_string()]))?;
+    }
+
+    core::render(
+        core::RenderRequest {
+            files,
+            data: request.data,
+            archival: request.archival,
+            document: request.document,
+        },
+        state.limits,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +540,7 @@ impl From<core::Error> for ErrorResponse {
     fn from(error: core::Error) -> Self {
         match error {
             core::Error::InvalidFiles(message) => Self::BadRequest(message),
-            core::Error::TemplateFailed(errors) => Self::TemplateFailed(errors),
+            core::Error::TemplateFailed { errors, .. } => Self::TemplateFailed(errors),
             core::Error::InvalidData(problems) => Self::InvalidData(problems),
             core::Error::Internal(message) => Self::Internal(message),
         }

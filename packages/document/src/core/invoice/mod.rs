@@ -15,10 +15,10 @@ use crate::core::profile::Profile;
 
 pub mod factur_x;
 
-/// What belongs to the template rather than to any one invoice.
+/// What belongs to the brand rather than to any one invoice.
 ///
 /// The issuer's own details are fixed at publish time and covered by the
-/// content hash: moving offices or changing bank means a new template version,
+/// content hash: moving offices or changing bank means a new brand version,
 /// which is exactly what reproducing an old invoice requires.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

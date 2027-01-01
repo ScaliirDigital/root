@@ -13,17 +13,10 @@ use crate::{
     core::{Files, ISSUER, LOGO},
 };
 
-/// The issuer and logo of the built-in invoice template, so there is one
-/// example company to maintain.
+/// The example company. The tests render the built-in invoice template with it.
 const SAMPLE: &[StarterFile] = &[
-    (
-        ISSUER,
-        include_bytes!("../../assets/templates/invoice/fixture.json"),
-    ),
-    (
-        LOGO,
-        include_bytes!("../../assets/templates/invoice/logo.svg"),
-    ),
+    (ISSUER, include_bytes!("../../assets/brand/issuer.json")),
+    (LOGO, include_bytes!("../../assets/brand/logo.svg")),
 ];
 
 #[derive(Subcommand)]

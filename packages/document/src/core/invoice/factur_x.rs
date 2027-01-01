@@ -510,20 +510,21 @@ fn escape(value: &str) -> String {
 mod tests {
     use super::*;
 
-    const BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/templates/invoice/");
+    const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/");
 
     fn example() -> (Issuer, Invoice) {
-        let issuer = std::fs::read_to_string(format!("{BASE}fixture.json"))
-            .expect("example fixture must exist");
+        let issuer = std::fs::read_to_string(format!("{ASSETS}brand/issuer.json"))
+            .expect("sample issuer must exist");
 
-        let request = std::fs::read_to_string(format!("{BASE}__data/request.json"))
-            .expect("example request must exist");
+        let request =
+            std::fs::read_to_string(format!("{ASSETS}templates/invoice/__data/request.json"))
+                .expect("example request must exist");
 
         let request: serde_json::Value =
             serde_json::from_str(&request).expect("example request must be json");
 
         (
-            serde_json::from_str(&issuer).expect("fixture must match the issuer schema"),
+            serde_json::from_str(&issuer).expect("sample issuer must match the issuer schema"),
             serde_json::from_value(request["data"].clone())
                 .expect("request data must match the invoice schema"),
         )

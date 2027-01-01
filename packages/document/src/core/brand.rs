@@ -22,17 +22,34 @@ impl Files {
     /// [`FilesError::Brand`] if the brand is invalid or the template already
     /// contains another one, and the errors of [`Files::read_dir`].
     pub fn add_brand(&mut self, root: &Path, directory: &Path) -> Result<(), FilesError> {
-        if self.content.keys().any(|path| path.starts_with("brand/"))
-            && fs::canonicalize(root.join("brand")).ok() != fs::canonicalize(directory).ok()
-        {
+        let brand = Self::read_brand(directory)?;
+
+        // The template's own brand, which `read_dir` has already read.
+        if fs::canonicalize(root.join("brand")).ok() == fs::canonicalize(directory).ok() {
+            return Ok(());
+        }
+
+        self.insert_brand(&brand, directory)
+    }
+
+    /// Adds a brand that has already been checked.
+    ///
+    /// `source` only names the brand in an error: its directory, or its ID and
+    /// version.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Brand`] if the template already contains a brand.
+    pub fn insert_brand(&mut self, brand: &Self, source: &Path) -> Result<(), FilesError> {
+        if self.content.keys().any(|path| path.starts_with("brand/")) {
             return Err(invalid(
-                directory,
+                source,
                 "the template already contains `brand/`".to_owned(),
             ));
         }
 
-        for (name, bytes) in Self::read_brand(directory)?.content {
-            self.content.insert(format!("brand/{name}"), bytes);
+        for (name, bytes) in &brand.content {
+            self.content.insert(format!("brand/{name}"), bytes.clone());
         }
 
         Ok(())

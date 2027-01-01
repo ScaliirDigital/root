@@ -6,18 +6,19 @@
 
 // Two sources, two lifetimes.
 //
-// `fixture.json` is part of the template: the issuer's own details, fixed at
-// publish time and covered by the content hash. Moving offices means a new
-// version, which is what reproducing an old invoice requires.
+// The issuer comes from the selected brand, or from the template's own `brand/`.
+// The XML is generated from the same file, so the page and the XML cannot name
+// different issuers. Its path is absolute because a shared brand sits beside
+// the templates, not inside them.
 //
 // The request is per document, injected by the host as an in-memory virtual
 // file. No fallback on purpose: missing or malformed data must fail here.
 //
-// The path is relative on purpose: an absolute one resolves against the Typst
+// Its path is relative on purpose: an absolute one resolves against the Typst
 // project root, which is the bundle on the server but the surrounding
 // directory in an editor. The cost is that the entrypoint has to sit at the
 // bundle root -- from a subdirectory, `__data/` would be looked for there.
-#let issuer = json("fixture.json")
+#let issuer = json("/brand/issuer.json")
 #let request = json("__data/request.json")
 #let data = request.data
 
@@ -65,7 +66,7 @@
   }
 }
 
-#require(issuer, ("seller",), where: "fixture")
+#require(issuer, ("seller",), where: "issuer")
 #require(data, ("number", "issued", "currency", "buyer", "lines", "totals"))
 #assert(data.lines.len() > 0, message: "invoice must have at least one line")
 

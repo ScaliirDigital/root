@@ -108,8 +108,6 @@ impl Files {
     ///
     /// Everything under [`INTERNAL_PREFIX`] is excluded: those files are
     /// injected per request, and a published copy would shadow the real data.
-    /// [`FIXTURE`] on the other hand is part of the template -- it carries the
-    /// issuer's own details, so changing them has to change the address.
     ///
     /// # Errors
     ///
@@ -127,9 +125,6 @@ impl Files {
         })
     }
 }
-
-/// Sample data, read separately: it validates a template but is not part of it.
-pub const FIXTURE: &str = "fixture.json";
 
 /// The request the host injects at render time.
 ///
@@ -405,7 +400,7 @@ mod tests {
 
         write(root.path(), "main.typ", b"= hello");
         write(root.path(), "components/header.typ", b"= header");
-        write(root.path(), FIXTURE, b"{}");
+        write(root.path(), "strings.json", b"{}");
         write(root.path(), REQUEST, b"{}");
         write(root.path(), ".hidden", b"ignored");
         write(root.path(), ".git/config", b"ignored");
@@ -415,8 +410,8 @@ mod tests {
         // Nested paths keep their shape so imports resolve as they do on disk.
         assert!(files.content.contains_key("components/header.typ"));
 
-        // The fixture belongs to the template; the injected request does not.
-        assert!(files.content.contains_key(FIXTURE));
+        // Assets belong to the template; the injected request does not.
+        assert!(files.content.contains_key("strings.json"));
         assert!(!files.content.contains_key(REQUEST));
 
         // Hidden entries are skipped, directories and all.

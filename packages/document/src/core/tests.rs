@@ -30,6 +30,19 @@ fn template(name: &str) -> Files {
         .unwrap_or_else(|error| panic!("{name}: {error}"))
 }
 
+/// The invoice template with the sample brand, which it needs to render.
+fn invoice() -> Files {
+    let root = template_root("invoice");
+    let brand = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/brand");
+    let mut files = template("invoice");
+
+    files
+        .add_brand(&root, &brand)
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    files
+}
+
 /// The render data a template ships for local work, as the host would inject
 /// it. Only the `data` half is passed to the engine -- the rest of the request
 /// is context the engine derives itself.
@@ -72,7 +85,7 @@ fn renders_the_invoice() {
     let mut engine = Engine::new();
 
     match engine.render(
-        &template("invoice"),
+        &invoice(),
         Some(&request_data("invoice")),
         None,
         &RenderOptions::default(),
@@ -91,7 +104,7 @@ fn rejects_missing_data() {
     let mut engine = Engine::new();
 
     let result = engine.render(
-        &template("invoice"),
+        &invoice(),
         None::<&serde_json::Value>,
         None,
         &RenderOptions::default(),
@@ -111,7 +124,7 @@ fn output_is_deterministic() {
     let mut engine = Engine::new();
     let options = RenderOptions::default();
     let data = request_data("invoice");
-    let files = template("invoice");
+    let files = invoice();
 
     let first = engine
         .render(&files, Some(&data), None, &options)
@@ -162,11 +175,6 @@ fn request_file_stays_out_of_the_bundle() {
     assert!(
         !files.content.contains_key("__data/request.json"),
         "the injected request must not travel in the bundle"
-    );
-
-    assert!(
-        files.content.contains_key("fixture.json"),
-        "the issuer's own details are part of the template"
     );
 }
 

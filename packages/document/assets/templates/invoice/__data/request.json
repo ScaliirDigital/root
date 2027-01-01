@@ -1,4 +1,5 @@
 {
+  "document": { "type": "invoice", "profile": "en16931" },
   "lang": "de",
   "has_xml": false,
   "data": {

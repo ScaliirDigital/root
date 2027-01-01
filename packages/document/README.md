@@ -67,10 +67,11 @@ document template publish hello ./hello
 PUBLISHED  hello v1 (3d0105655747)
 ```
 
-Publishing compiles the template against its local data first — no data, no
-publish, otherwise "it compiles" is the only guarantee you have. A published
-version is never overwritten; republishing identical content returns the
-existing version instead of minting a new one.
+Publishing first runs the example request in `__data/request.json` as a test,
+exactly like a real render, and stores no PDF. No example request, no publish:
+otherwise "it uploads" is the only guarantee you have. A published version is
+never overwritten; republishing identical content returns the existing version
+instead of minting a new one.
 
 Rendering it takes data only:
 
@@ -86,23 +87,22 @@ and stores nothing.
 
 ## Templates
 
-A template is a directory. Two of its files are JSON and they do different
-jobs, which is worth getting right once:
+A template is a directory:
 
 ```text
 invoice/
   main.typ              the entrypoint
   brand.typ             partials and assets, imported by path
-  logo.svg
-  fixture.json          data that belongs to the template: your company,
-                        your bank details. Published with the bundle and
-                        frozen into every version made from it.
-  __data/request.json   an example request, for editing locally. Excluded
-                        from the bundle — it stands in for what a caller sends.
+  de.json, en.json
+  __data/request.json   an example request, for editing locally and for the
+                        test at publish. Excluded from the bundle — it stands
+                        in for what a caller sends.
 ```
 
-Everything that varies per document travels in the request. Everything that
-does not lives in the template and cannot drift between renders.
+Everything that varies per document travels in the request. Layout and texts
+live in the template. The issuer's details and logo come from a
+[brand](#brands). Templates and brands have immutable versions, so neither can
+drift between renders.
 
 Data arrives as a value, never as syntax:
 
@@ -130,7 +130,8 @@ run in pooled worker processes, because a runaway Typst loop cannot be
 cancelled from inside its own thread.
 
 Two templates ship in the binary. `--template minimal` is the default and is
-two files; `--template invoice` is a complete Factur-X invoice:
+two files; `--template invoice` is a complete Factur-X invoice and needs a
+brand:
 
 ```console
 document template init ./invoice --template invoice
@@ -143,7 +144,7 @@ templates can share them:
 
 ```text
 brand/
-  issuer.json           `seller` and `payment`, in the shape of `fixture.json`
+  issuer.json           `seller` and `payment`: your company, your bank details
   logo.svg
 ```
 
@@ -218,9 +219,52 @@ The server checks that exactly these two files are present and that the issuer i
 valid. It compiles nothing and does not decode the logo; only the CLI checks that
 it is an SVG image. Publishing known content returns its existing version.
 
-A render cannot select a published brand yet. A published template still has to
-contain the `brand/` it reads, `template publish` does not take `--brand`, and
-invoices still take the issuer from `fixture.json`.
+### Rendering with a published brand
+
+Create a brand, check it, and publish it:
+
+```console
+document brand init ./brand
+document brand check ./brand
+document brand publish acme ./brand
+```
+
+Create a template, check it with the local brand, and publish it. `--brand` names
+the published brand for the test render; neither the brand nor its ID is stored
+with the template:
+
+```console
+document template init ./invoice --template invoice
+document template check ./invoice --brand ./brand
+document template publish invoice ./invoice --brand acme@1
+```
+
+Every render then names the brand and its version, so one template serves several
+issuers:
+
+```console
+jq '.brand = {id: "acme", version: 1}' ./invoice/__data/request.json > request.json
+
+curl -fsS -X POST localhost:8080/templates/invoice/1/render \
+  -H 'content-type: application/json' \
+  -d @request.json \
+  -o invoice.pdf
+```
+
+The example request may name a `brand` itself; `publish --brand` replaces it.
+
+For a single issuer, the template can contain the brand instead. It is then
+published and versioned with the template, and no command or request names it:
+
+```console
+document brand init ./invoice/brand
+document template check ./invoice
+document template publish invoice ./invoice
+```
+
+A render answers 422 if the brand or its version does not exist, if the template
+already contains `brand/` and the request selects another one, or if an invoice has
+no issuer. A publish answers 422 for the same reasons and stores nothing.
 
 ## Invoices
 
@@ -229,31 +273,28 @@ profile; the server validates the data against that profile, builds the XML,
 embeds it, and writes the XMP metadata that makes the result a ZUGFeRD invoice
 rather than a PDF with a file stuck to it.
 
-```console
-document template init ./invoice --template invoice
-document template publish invoice ./invoice
+[Rendering with a published brand](#rendering-with-a-published-brand) shows every
+step from an empty directory to the finished invoice.
 
-jq '{document: {type: "invoice", profile: "en16931", lang: "de"}, data: .data}' \
-  ./invoice/__data/request.json > request.json
-
-curl -fsS -X POST localhost:8080/templates/invoice/1/render \
-  -H 'content-type: application/json' \
-  -d @request.json \
-  -o invoice.pdf
-```
-
-The request carries a `document` block next to the data:
+The request carries a `document` block and the brand next to the data:
 
 ```json
 {
-  "document": { "type": "invoice", "profile": "en16931", "lang": "de" },
+  "document": { "type": "invoice", "profile": "en16931" },
+  "brand": { "id": "acme", "version": 1 },
   "data": { "number": "2026-0042", "issued": "2026-08-13" }
 }
 ```
 
-Seller and payment details are not in the request — they come from the
-template's `fixture.json`, so they are fixed for every invoice made from that
-version. An invoice is always rendered as PDF/A-3b with a fixed timestamp —
+Seller and payment details are not in the request. The page and the XML both read
+them from `/brand/issuer.json`, so they cannot name different issuers. That file
+comes from the selected brand version or from the template's own `brand/`.
+
+`template check` and `document compile` test only the page. The invoice data and
+the XML are first tested at publish, if the example request has the `document`
+block.
+
+An invoice is always rendered as PDF/A-3b with a fixed timestamp —
 that is the container attachments require, so you never have to ask for it.
 
 `minimum`, `basic` and `en16931` are implemented and each validates against
@@ -268,10 +309,10 @@ One binary, whether you are editing a template or running the service.
 
 | | |
 |---|---|
-| `document template init <dir> [--template minimal\|invoice]` | write a built-in template |
+| `document template init <dir> [--template minimal\|invoice] [--compile] [--brand <dir>]` | write a built-in template, and render it with `--compile` |
 | `document template check <dir> [--brand <dir>]` | compile against the data, exit 0 or 1 |
 | `document template hash <dir>` | the bundle's content address |
-| `document template publish <id> <dir>` | upload it as a new version |
+| `document template publish <id> <dir> [--brand <id>@<version>]` | test it with the example request and store it as a new version |
 | `document template list` | what is published |
 | `document template get <id> <version>` | the manifest of one version |
 | `document brand init <dir>` | write an example issuer and logo |
@@ -334,9 +375,10 @@ cannot take the service with it. A memory limit is **not** enforced in-process
 — `setrlimit` needs `unsafe`, which this crate forbids. Set it in your
 deployment.
 
-`fixture.json` is published with the bundle, and a published version is never
-deleted. Put your own issuer details there, not a
-real customer record.
+A brand's `issuer.json` is published, on its own or inside a template, and a
+published version is never deleted. Put your own issuer details there, not a real
+customer record. The example request is sent to the server for the test render, but
+not stored.
 
 ## Performance
 
@@ -366,7 +408,7 @@ across any run.
 - PDF/A-3b, with fonts embedded and the timestamp fixed
 - Factur-X generated from the invoice data — MINIMUM, BASIC and EN 16931, each validated against Mustangproject
 - Versioned, immutable templates on disk or S3, addressed by content hash
-- Published brands, versioned and stored the same way
+- Published brands, versioned and stored the same way, selected per render by id and version
 - Compiles in pooled worker processes, with wall-clock and size limits
 - One binary for both: CLI and HTTP service
 

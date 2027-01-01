@@ -529,6 +529,23 @@ fn publish_rejects_malformed_request_json() {
 }
 
 #[test]
+fn publish_rejects_a_malformed_brand() {
+    for brand in ["acme", "acme@", "acme@latest", "@1"] {
+        let output = run(document().args([
+            "template",
+            "publish",
+            "invoice",
+            "./invoice",
+            "--brand",
+            brand,
+        ]));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains("expected `<id>@<version>`"));
+    }
+}
+
+#[test]
 fn publish_accepts_explicit_data() {
     let temp = temp();
     let directory = init_template(temp.path(), "publish-explicit-data");
@@ -1163,7 +1180,7 @@ fn compile_reports_an_invalid_worker_count() {
 #[test]
 fn init_writes_the_invoice_template() {
     let temp = temp();
-    let directory = temp.path().join("invoice");
+    let directory = temp.path().join("client invoice");
 
     let output = run(document()
         .args(["template", "init"])
@@ -1172,13 +1189,103 @@ fn init_writes_the_invoice_template() {
 
     assert_success(&output);
     assert!(directory.join("brand.typ").is_file());
-    assert!(directory.join("fixture.json").is_file());
+    assert!(!directory.join("brand").exists());
 
     // The invoice template is the one that has to stay valid.
-    let check = run(document().args(["template", "check"]).arg(&directory));
+    run_local_steps(&output, temp.path());
+    assert!(directory.join("brand/issuer.json").is_file());
+}
 
-    assert_success(&check);
-    assert!(stdout(&check).contains("PASSED"));
+/// Runs the commands `template init` prints under `next:` through a shell, as
+/// a user would paste them. Those that need a server are not run: their
+/// arguments are returned as the shell splits them.
+fn run_local_steps(init: &Output, current_dir: &Path) -> Vec<Vec<String>> {
+    let printed = stdout(init);
+    let (_, steps) = printed
+        .split_once("next:\n")
+        .expect("init prints no next steps");
+
+    let (publish, local): (Vec<_>, Vec<_>) =
+        steps.lines().partition(|step| step.contains(" publish "));
+
+    let shell = |document: &str, step: &str| {
+        let output = run(Command::new("sh")
+            .current_dir(current_dir)
+            .env("EXE", EXE)
+            .arg("-c")
+            .arg(format!("document() {{ {document}; }}\n{step}")));
+
+        assert_success(&output);
+        output
+    };
+
+    for step in local {
+        shell(r#""$EXE" "$@""#, step);
+    }
+
+    assert!(current_dir.join("main.pdf").is_file());
+
+    publish
+        .into_iter()
+        .map(|step| {
+            stdout(&shell(r#"printf '%s\n' "$@""#, step))
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn init_compiles_the_invoice_template_with_a_brand() {
+    let temp = temp();
+    let directory = temp.path().join("client's invoice");
+    let brand = init_brand(temp.path(), "sample brand");
+
+    let output = run(document()
+        .args(["template", "init"])
+        .arg(&directory)
+        .args(["--template", "invoice", "--compile", "--brand"])
+        .arg(&brand));
+
+    assert_success(&output);
+    assert!(directory.join("client's invoice.pdf").is_file());
+    assert!(!directory.join("brand").exists());
+
+    let publish = run_local_steps(&output, temp.path());
+
+    let directory = directory.display().to_string();
+    let brand = brand.display().to_string();
+    assert_eq!(
+        publish,
+        [
+            vec!["brand", "publish", "acme", &brand],
+            vec![
+                "template",
+                "publish",
+                "client's invoice",
+                &directory,
+                "--brand",
+                "acme@1",
+            ],
+        ]
+    );
+}
+
+#[test]
+fn init_refuses_to_compile_the_invoice_template_without_a_brand() {
+    let temp = temp();
+    let directory = temp.path().join("invoice");
+
+    let output = run(document().args(["template", "init"]).arg(&directory).args([
+        "--template",
+        "invoice",
+        "--compile",
+    ]));
+
+    assert_failure(&output);
+    assert!(stderr(&output).contains("document brand init"));
+    assert!(!directory.exists());
 }
 
 #[test]
@@ -1187,7 +1294,7 @@ fn init_defaults_to_the_minimal_template() {
     let directory = init_template(temp.path(), "default");
 
     assert!(directory.join("main.typ").is_file());
-    assert!(!directory.join("fixture.json").exists());
+    assert!(!directory.join("brand.typ").exists());
 }
 
 #[test]
