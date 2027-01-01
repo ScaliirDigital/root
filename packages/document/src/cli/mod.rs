@@ -40,7 +40,7 @@ Examples:
         brand: Option<PathBuf>,
     },
 
-    /// Create, check, and publish the issuer details and logo that templates share.
+    /// Create, check, and publish the identity and the logo that templates share.
     Brand {
         #[command(subcommand)]
         command: brand::Command,

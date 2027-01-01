@@ -100,7 +100,7 @@ invoice/
 ```
 
 Everything that varies per document travels in the request. Layout and texts
-live in the template. The issuer's details and logo come from a
+live in the template. The identity and the logo come from a
 [brand](#brands). Templates and brands have immutable versions, so neither can
 drift between renders.
 
@@ -139,12 +139,12 @@ document template init ./invoice --template invoice
 
 ## Brands
 
-A brand is the issuer's details and logo in a directory of their own, so several
+A brand is an identity and a logo in a directory of their own, so several
 templates can share them:
 
 ```text
 brand/
-  issuer.json           `seller` and `payment`: your company, your bank details
+  identity.json         `business` and `payment`: your company, your bank details
   logo.svg
 ```
 
@@ -157,9 +157,9 @@ file. A template reads the brand from a fixed path, whatever the directory is
 called on disk:
 
 ```typst
-#let issuer = json("/brand/issuer.json")
+#let identity = json("/brand/identity.json")
 
-#issuer.seller.name
+#identity.business.name
 #image("/brand/logo.svg")
 ```
 
@@ -178,8 +178,8 @@ typst compile --root ./documents ./documents/customer/invoice/main.typ
 ```
 
 A brand contains these two files and nothing else, apart from hidden files, which
-are ignored. A missing file, an invalid issuer, a logo that is not an SVG image or
-an additional entry is an error. If the template already contains `brand/`,
+are ignored. A missing file, an invalid identity, a logo that is not an SVG image
+or an additional entry is an error. If the template already contains `brand/`,
 `--brand` accepts only that directory.
 
 The server stores brands next to templates, each with its own ID and immutable
@@ -206,17 +206,17 @@ has no hash and is never uploaded. A brand and a template may share an ID.
 | `GET /brands` | every brand with its versions |
 | `GET /brands/{id}/{version}` | the manifest of one version, or 404 |
 
-The upload is multipart with one `file` part each for `issuer.json` and
+The upload is multipart with one `file` part each for `identity.json` and
 `logo.svg`:
 
 ```console
 curl -X POST localhost:8080/brands/acme \
-  -F 'file=@documents/brand/issuer.json' \
+  -F 'file=@documents/brand/identity.json' \
   -F 'file=@documents/brand/logo.svg'
 ```
 
-The server checks that exactly these two files are present and that the issuer is
-valid. It compiles nothing and does not decode the logo; only the CLI checks that
+The server checks that exactly these two files are present and that the identity
+is valid. It compiles nothing and does not decode the logo; only the CLI checks that
 it is an SVG image. Publishing known content returns its existing version.
 
 ### Rendering with a published brand
@@ -240,7 +240,7 @@ document template publish invoice ./invoice --brand acme@1
 ```
 
 Every render then names the brand and its version, so one template serves several
-issuers:
+businesses:
 
 ```console
 jq '.brand = {id: "acme", version: 1}' ./invoice/__data/request.json > request.json
@@ -253,7 +253,7 @@ curl -fsS -X POST localhost:8080/templates/invoice/1/render \
 
 The example request may name a `brand` itself; `publish --brand` replaces it.
 
-For a single issuer, the template can contain the brand instead. It is then
+For a single business, the template can contain the brand instead. It is then
 published and versioned with the template, and no command or request names it:
 
 ```console
@@ -264,7 +264,7 @@ document template publish invoice ./invoice
 
 A render answers 422 if the brand or its version does not exist, if the template
 already contains `brand/` and the request selects another one, or if an invoice has
-no issuer. A publish answers 422 for the same reasons and stores nothing.
+no identity. A publish answers 422 for the same reasons and stores nothing.
 
 ## Invoices
 
@@ -286,9 +286,10 @@ The request carries a `document` block and the brand next to the data:
 }
 ```
 
-Seller and payment details are not in the request. The page and the XML both read
-them from `/brand/issuer.json`, so they cannot name different issuers. That file
-comes from the selected brand version or from the template's own `brand/`.
+Business and payment details are not in the request. The page and the XML both
+read them from `/brand/identity.json`, so they cannot name different businesses.
+That file comes from the selected brand version or from the template's own
+`brand/`.
 
 `template check` and `document compile` test only the page. The invoice data and
 the XML are first tested at publish, if the example request has the `document`
@@ -315,8 +316,8 @@ One binary, whether you are editing a template or running the service.
 | `document template publish <id> <dir> [--brand <id>@<version>]` | test it with the example request and store it as a new version |
 | `document template list` | what is published |
 | `document template get <id> <version>` | the manifest of one version |
-| `document brand init <dir>` | write an example issuer and logo |
-| `document brand check <dir>` | check the issuer and logo, exit 0 or 1 |
+| `document brand init <dir>` | write an example identity and logo |
+| `document brand check <dir>` | check the identity and logo, exit 0 or 1 |
 | `document brand hash <dir>` | the brand's content address |
 | `document brand publish <id> <dir>` | upload it as a new version |
 | `document brand list` | what is published |
@@ -375,8 +376,8 @@ cannot take the service with it. A memory limit is **not** enforced in-process
 — `setrlimit` needs `unsafe`, which this crate forbids. Set it in your
 deployment.
 
-A brand's `issuer.json` is published, on its own or inside a template, and a
-published version is never deleted. Put your own issuer details there, not a real
+A brand's `identity.json` is published, on its own or inside a template, and a
+published version is never deleted. Put your own business details there, not a real
 customer record. The example request is sent to the server for the test render, but
 not stored.
 

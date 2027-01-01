@@ -1,18 +1,18 @@
-//! The issuer's details and logo, shared by several templates.
+//! The identity and the logo, shared by several templates.
 
 use std::{collections::BTreeMap, fs, io, path::Path};
 
 use crate::core::{
     engine::is_svg,
     files::{Files, FilesError, collect},
-    invoice::Issuer,
+    invoice::Identity,
 };
 
-pub const ISSUER: &str = "issuer.json";
+pub const IDENTITY: &str = "identity.json";
 pub const LOGO: &str = "logo.svg";
 
 impl Files {
-    /// Adds the brand in `directory` as `brand/issuer.json` and `brand/logo.svg`.
+    /// Adds the brand in `directory` as `brand/identity.json` and `brand/logo.svg`.
     ///
     /// `root` is the directory these files were read from. It tells the
     /// template's own `brand/` apart from a second brand that would replace it.
@@ -72,7 +72,7 @@ impl Files {
             let name = entry.file_name();
             let hidden = name.as_encoded_bytes().starts_with(b".");
 
-            if !hidden && ((name != ISSUER && name != LOGO) || entry.path().is_dir()) {
+            if !hidden && ((name != IDENTITY && name != LOGO) || entry.path().is_dir()) {
                 return Err(additional(&entry.path()));
             }
         }
@@ -105,9 +105,9 @@ impl Files {
     /// # Errors
     ///
     /// [`FilesError::Brand`] for a missing or additional file or an invalid
-    /// issuer.
+    /// identity.
     pub fn check_brand(&self, directory: &Path) -> Result<(), FilesError> {
-        for name in [ISSUER, LOGO] {
+        for name in [IDENTITY, LOGO] {
             if !self.content.contains_key(name) {
                 return Err(invalid(&directory.join(name), "file is missing".to_owned()));
             }
@@ -116,13 +116,13 @@ impl Files {
         if let Some(path) = self
             .content
             .keys()
-            .find(|path| *path != ISSUER && *path != LOGO)
+            .find(|path| *path != IDENTITY && *path != LOGO)
         {
             return Err(additional(&directory.join(path)));
         }
 
-        check_issuer(&self.content[ISSUER])
-            .map_err(|problem| invalid(&directory.join(ISSUER), problem))
+        check_identity(&self.content[IDENTITY])
+            .map_err(|problem| invalid(&directory.join(IDENTITY), problem))
     }
 }
 
@@ -136,15 +136,15 @@ fn invalid(path: &Path, problem: String) -> FilesError {
 fn additional(path: &Path) -> FilesError {
     invalid(
         path,
-        format!("a brand contains only the files `{ISSUER}` and `{LOGO}`"),
+        format!("a brand contains only the files `{IDENTITY}` and `{LOGO}`"),
     )
 }
 
-fn check_issuer(bytes: &[u8]) -> Result<(), String> {
-    let issuer: Issuer = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+fn check_identity(bytes: &[u8]) -> Result<(), String> {
+    let identity: Identity = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
 
     let mut problems = Vec::new();
-    issuer.seller.check("seller", &mut problems);
+    identity.business.check("business", &mut problems);
 
     if problems.is_empty() {
         Ok(())

@@ -1193,7 +1193,7 @@ fn init_writes_the_invoice_template() {
 
     // The invoice template is the one that has to stay valid.
     run_local_steps(&output, temp.path());
-    assert!(directory.join("brand/issuer.json").is_file());
+    assert!(directory.join("brand/identity.json").is_file());
 }
 
 /// Runs the commands `template init` prints under `next:` through a shell, as
@@ -1330,7 +1330,7 @@ fn branded_template(parent: &Path) -> PathBuf {
     fs::write(directory.join("__data/request.json"), b"{}").expect("failed to write request");
     fs::write(
         directory.join("main.typ"),
-        "#json(\"/brand/issuer.json\").seller.name\n#image(\"/brand/logo.svg\")",
+        "#json(\"/brand/identity.json\").business.name\n#image(\"/brand/logo.svg\")",
     )
     .expect("failed to write template");
 
@@ -1359,7 +1359,7 @@ fn brand_error(break_brand: impl FnOnce(&Path)) -> String {
 
 #[test]
 fn brand_init_refuses_to_replace_either_file() {
-    for (name, other) in [("issuer.json", "logo.svg"), ("logo.svg", "issuer.json")] {
+    for (name, other) in [("identity.json", "logo.svg"), ("logo.svg", "identity.json")] {
         let temp = temp();
 
         fs::write(temp.path().join(name), "mine").expect("failed to write existing file");
@@ -1417,12 +1417,13 @@ fn compile_renders_two_brands_with_one_template() {
     let first = init_brand(temp.path(), "first");
     let second = init_brand(temp.path(), "second");
 
-    let issuer = fs::read_to_string(second.join("issuer.json")).expect("failed to read issuer");
+    let identity =
+        fs::read_to_string(second.join("identity.json")).expect("failed to read identity");
     fs::write(
-        second.join("issuer.json"),
-        issuer.replace("Example Company Ltd", "Another Company Ltd"),
+        second.join("identity.json"),
+        identity.replace("Example Company Ltd", "Another Company Ltd"),
     )
-    .expect("failed to write issuer");
+    .expect("failed to write identity");
 
     for (brand, name) in [
         (first, "Example Company Ltd"),
@@ -1504,7 +1505,7 @@ fn a_missing_brand_directory_fails() {
 
 #[test]
 fn a_missing_brand_file_fails() {
-    for name in ["issuer.json", "logo.svg"] {
+    for name in ["identity.json", "logo.svg"] {
         let error = brand_error(|brand| {
             fs::remove_file(brand.join(name)).expect("failed to remove brand file");
         });
@@ -1514,24 +1515,25 @@ fn a_missing_brand_file_fails() {
 }
 
 #[test]
-fn a_malformed_issuer_fails() {
+fn a_malformed_identity_fails() {
     let error = brand_error(|brand| {
-        fs::write(brand.join("issuer.json"), "{ nope").expect("failed to write issuer");
+        fs::write(brand.join("identity.json"), "{ nope").expect("failed to write identity");
     });
 
-    assert!(error.contains("issuer.json`: key must be a string"));
+    assert!(error.contains("identity.json`: key must be a string"));
 }
 
 #[test]
-fn an_invalid_issuer_fails() {
+fn an_invalid_identity_fails() {
     let error = brand_error(|brand| {
-        let path = brand.join("issuer.json");
-        let issuer = fs::read_to_string(&path).expect("failed to read issuer");
+        let path = brand.join("identity.json");
+        let identity = fs::read_to_string(&path).expect("failed to read identity");
 
-        fs::write(path, issuer.replace("\"DE\"", "\"Germany\"")).expect("failed to write issuer");
+        fs::write(path, identity.replace("\"DE\"", "\"Germany\""))
+            .expect("failed to write identity");
     });
 
-    assert!(error.contains("issuer.json`: `seller.address.country` is not"));
+    assert!(error.contains("identity.json`: `business.address.country` is not"));
 }
 
 #[test]
@@ -1551,6 +1553,13 @@ fn an_additional_brand_entry_fails() {
     });
 
     assert!(error.contains("fonts`: a brand contains only the files"));
+
+    let error = brand_error(|brand| {
+        fs::rename(brand.join("identity.json"), brand.join("issuer.json"))
+            .expect("failed to rename identity");
+    });
+
+    assert!(error.contains("issuer.json`: a brand contains only the files"));
 }
 
 #[test]

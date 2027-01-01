@@ -500,10 +500,10 @@ fn binary_file_part(name: &str, content: Vec<u8>) -> reqwest::blocking::multipar
 
 const TRIVIAL: &str = "= Fine";
 
-/// What `document brand init` writes as `issuer.json`.
-const SAMPLE_ISSUER: &str = include_str!(concat!(
+/// What `document brand init` writes as `identity.json`.
+const SAMPLE_IDENTITY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/assets/brand/issuer.json"
+    "/assets/brand/identity.json"
 ));
 
 // -----------------------------------------------------------------------------
@@ -763,16 +763,27 @@ fn an_invalid_brand_is_rejected() {
 
     for (parts, problem) in [
         (
-            vec![("issuer.json", SAMPLE_ISSUER)],
+            vec![("identity.json", SAMPLE_IDENTITY)],
             "`logo.svg`: file is missing",
         ),
         (
-            vec![("issuer.json", "{}"), ("logo.svg", "<svg/>")],
-            "`issuer.json`: ",
+            vec![("identity.json", "{}"), ("logo.svg", "<svg/>")],
+            "`identity.json`: ",
         ),
         (
             vec![
-                ("issuer.json", SAMPLE_ISSUER),
+                ("identity.json", r#"{"seller":{}}"#),
+                ("logo.svg", "<svg/>"),
+            ],
+            "`identity.json`: unknown field `seller`",
+        ),
+        (
+            vec![("issuer.json", SAMPLE_IDENTITY), ("logo.svg", "<svg/>")],
+            "`identity.json`: file is missing",
+        ),
+        (
+            vec![
+                ("identity.json", SAMPLE_IDENTITY),
                 ("logo.svg", "<svg/>"),
                 ("font.ttf", ""),
             ],
@@ -805,7 +816,7 @@ fn a_logo_is_stored_without_decoding_it() {
     let service = Service::start();
 
     let form = reqwest::blocking::multipart::Form::new()
-        .part("file", file_part("issuer.json", SAMPLE_ISSUER))
+        .part("file", file_part("identity.json", SAMPLE_IDENTITY))
         .part("file", file_part("logo.svg", "not an image"));
 
     assert_eq!(post_multipart(&service, "/brands/acme", form).status(), 201);
@@ -824,10 +835,10 @@ fn one_invoice_template_renders_with_two_brands() {
     let directory = publish_invoice(&service, "invoice");
 
     fs::write(
-        directory.path().join("issuer.json"),
-        SAMPLE_ISSUER.replace(FIRST, SECOND),
+        directory.path().join("identity.json"),
+        SAMPLE_IDENTITY.replace(FIRST, SECOND),
     )
-    .expect("failed to write issuer");
+    .expect("failed to write identity");
     assert_success(&brand(
         &service,
         &["publish", "other", path_str(directory.path())],
@@ -924,7 +935,7 @@ fn a_failed_test_render_stores_no_version() {
     fs::write(&invalid, request.to_string()).expect("failed to write request");
 
     for (args, reason) in [
-        (&[][..], "an invoice needs an issuer"),
+        (&[][..], "an invoice needs an identity"),
         (&["--brand", "acme@2"], "brand `acme` version 2 not found"),
         (
             &["--brand", "acme@1", "--data", path_str(&invalid)],
@@ -1435,17 +1446,17 @@ fn the_server_rejects_an_illegal_path_at_publish() {
 }
 
 #[test]
-fn an_invoice_without_an_issuer_is_rejected() {
+fn an_invoice_without_an_identity_is_rejected() {
     let service = Service::start();
-    let (_temp, _directory) = publish_example(&service, "no-issuer");
+    let (_temp, _directory) = publish_example(&service, "no-identity");
 
-    let response = render(&service, "no-issuer", &invoice_request());
+    let response = render(&service, "no-identity", &invoice_request());
 
     assert_eq!(response.status(), 422);
 
     let body = response.text().expect("no body");
     assert!(
-        body.contains("an invoice needs an issuer: select a brand"),
+        body.contains("an invoice needs an identity: select a brand"),
         "unexpected error: {body}"
     );
 }
@@ -1455,12 +1466,20 @@ fn invoice_data_that_is_not_an_invoice_is_rejected() {
     let service = Service::start();
     let _brand = publish_invoice(&service, "shape");
 
-    let mut request = branded_invoice_request("acme", 1);
-    request["data"] = serde_json::json!({});
+    for (data, problem) in [
+        (serde_json::json!({}), "missing field"),
+        (serde_json::json!({ "buyer": {} }), "unknown field `buyer`"),
+    ] {
+        let mut request = branded_invoice_request("acme", 1);
+        request["data"] = data;
 
-    let response = render(&service, "shape", &request);
+        let response = render(&service, "shape", &request);
 
-    assert_eq!(response.status(), 422);
+        assert_eq!(response.status(), 422);
+
+        let body = response.text().expect("no body");
+        assert!(body.contains(problem), "unexpected error: {body}");
+    }
 }
 
 /// Parses as an invoice but does not hold up as one: every problem comes back
@@ -1522,31 +1541,31 @@ fn a_publish_with_an_unreadable_source_is_rejected() {
 /// The caller cannot fix a file inside a published template, so this is not a
 /// client error.
 #[test]
-fn a_corrupt_issuer_in_a_stored_template_is_an_internal_error() {
+fn a_corrupt_identity_in_a_stored_template_is_an_internal_error() {
     let service = Service::start();
 
-    // The example request asks for no invoice, so nothing reads the issuer at
+    // The example request asks for no invoice, so nothing reads the identity at
     // publish time.
     let form = reqwest::blocking::multipart::Form::new()
         .text("fixture", r#"{"data":{}}"#)
         .part("file", file_part("main.typ", TRIVIAL))
         .part(
             "file",
-            file_part("brand/issuer.json", "{ definitely not json"),
+            file_part("brand/identity.json", "{ definitely not json"),
         );
 
     assert_eq!(
-        post_multipart(&service, "/templates/corrupt-issuer", form).status(),
+        post_multipart(&service, "/templates/corrupt-identity", form).status(),
         201
     );
 
-    let response = render(&service, "corrupt-issuer", &invoice_request());
+    let response = render(&service, "corrupt-identity", &invoice_request());
 
     assert_eq!(response.status(), 500);
 
     let body = response.text().expect("no body");
     assert!(
-        body.contains("brand/issuer.json"),
+        body.contains("brand/identity.json"),
         "the error should name the corrupt file: {body}"
     );
 }

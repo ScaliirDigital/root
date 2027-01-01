@@ -13,7 +13,7 @@ use std::fmt::Write;
 
 use rust_decimal::Decimal;
 
-use super::{Invoice, Issuer, Line, Party, TaxBreakdown};
+use super::{BillingDetails, Identity, Invoice, Line, TaxBreakdown};
 use crate::core::profile::Profile;
 
 const RSM: &str = "urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100";
@@ -29,7 +29,7 @@ const DATE_FORMAT: &str = "102";
 /// The invoice is expected to have passed [`Invoice::validate`] for this
 /// profile already -- this function writes what it is given.
 #[must_use]
-pub fn generate(issuer: &Issuer, invoice: &Invoice, profile: Profile) -> String {
+pub fn generate(identity: &Identity, invoice: &Invoice, profile: Profile) -> String {
     let mut xml = String::with_capacity(4096);
 
     xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -50,7 +50,7 @@ pub fn generate(issuer: &Issuer, invoice: &Invoice, profile: Profile) -> String 
 
     context(&mut xml, profile);
     header(&mut xml, invoice, profile);
-    supply_chain_transaction(&mut xml, issuer, invoice, profile);
+    supply_chain_transaction(&mut xml, identity, invoice, profile);
 
     xml.push_str("</rsm:CrossIndustryInvoice>");
     xml
@@ -105,13 +105,14 @@ fn header(xml: &mut String, invoice: &Invoice, profile: Profile) {
     xml.push_str("</rsm:ExchangedDocument>");
 }
 
-/// The three sections that carry the actual invoice: lines, parties, totals.
+/// The three sections that carry the actual invoice: lines, billing details,
+/// totals.
 ///
 /// Order is fixed by the schema. MINIMUM omits the lines entirely, which is
 /// exactly why it is not a valid invoice.
 fn supply_chain_transaction(
     xml: &mut String,
-    issuer: &Issuer,
+    identity: &Identity,
     invoice: &Invoice,
     profile: Profile,
 ) {
@@ -123,9 +124,9 @@ fn supply_chain_transaction(
         }
     }
 
-    agreement(xml, issuer, invoice, profile);
+    agreement(xml, identity, invoice, profile);
     delivery(xml, invoice, profile);
-    settlement(xml, issuer, invoice, profile);
+    settlement(xml, identity, invoice, profile);
 
     xml.push_str("</rsm:SupplyChainTradeTransaction>");
 }
@@ -188,43 +189,43 @@ fn line_item(xml: &mut String, index: usize, line: &Line, currency: &str) {
     let _ = currency;
 }
 
-/// How much of a party the profile lets us state.
+/// How much of the billing details the profile lets us state.
 ///
 /// MINIMUM is not a reduced EN 16931: it forbids what it does not require, so
-/// a full address on the buyer makes the document invalid rather than verbose.
+/// a full address on the customer makes the document invalid rather than verbose.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PartyDetail {
-    /// Name only -- the buyer under MINIMUM.
+enum DetailLevel {
+    /// Name only -- the customer under MINIMUM.
     NameOnly,
-    /// Name, country and tax registration -- the seller under MINIMUM.
+    /// Name, country and tax registration -- the business under MINIMUM.
     Identified,
     /// Full postal address and tax registration.
     Full,
 }
 
-fn agreement(xml: &mut String, issuer: &Issuer, invoice: &Invoice, profile: Profile) {
+fn agreement(xml: &mut String, identity: &Identity, invoice: &Invoice, profile: Profile) {
     let (seller, buyer) = if profile >= Profile::Basic {
-        (PartyDetail::Full, PartyDetail::Full)
+        (DetailLevel::Full, DetailLevel::Full)
     } else {
-        (PartyDetail::Identified, PartyDetail::NameOnly)
+        (DetailLevel::Identified, DetailLevel::NameOnly)
     };
 
     xml.push_str("<ram:ApplicableHeaderTradeAgreement>");
-    party(xml, "SellerTradeParty", &issuer.seller, seller);
-    party(xml, "BuyerTradeParty", &invoice.buyer, buyer);
+    billing_details(xml, "SellerTradeParty", &identity.business, seller);
+    billing_details(xml, "BuyerTradeParty", &invoice.customer, buyer);
     xml.push_str("</ram:ApplicableHeaderTradeAgreement>");
 }
 
-fn party(xml: &mut String, element: &str, party: &Party, detail: PartyDetail) {
+fn billing_details(xml: &mut String, element: &str, details: &BillingDetails, level: DetailLevel) {
     let _ = write!(
         xml,
         "<ram:{element}><ram:Name>{name}</ram:Name>",
-        name = escape(&party.name),
+        name = escape(&details.name),
     );
 
-    match detail {
-        PartyDetail::NameOnly => {}
-        PartyDetail::Identified => {
+    match level {
+        DetailLevel::NameOnly => {}
+        DetailLevel::Identified => {
             let _ = write!(
                 xml,
                 concat!(
@@ -232,10 +233,10 @@ fn party(xml: &mut String, element: &str, party: &Party, detail: PartyDetail) {
                     "<ram:CountryID>{country}</ram:CountryID>",
                     "</ram:PostalTradeAddress>"
                 ),
-                country = escape(&party.address.country),
+                country = escape(&details.address.country),
             );
         }
-        PartyDetail::Full => {
+        DetailLevel::Full => {
             let _ = write!(
                 xml,
                 concat!(
@@ -246,18 +247,18 @@ fn party(xml: &mut String, element: &str, party: &Party, detail: PartyDetail) {
                     "<ram:CountryID>{country}</ram:CountryID>",
                     "</ram:PostalTradeAddress>"
                 ),
-                postcode = escape(&party.address.postcode),
-                street = escape(&party.address.street),
-                city = escape(&party.address.city),
-                country = escape(&party.address.country),
+                postcode = escape(&details.address.postcode),
+                street = escape(&details.address.street),
+                city = escape(&details.address.city),
+                country = escape(&details.address.country),
             );
         }
     }
 
     // Scheme `VA` marks a VAT identifier, `FC` a national tax number. The
     // scheme is what distinguishes them; the element is the same.
-    if detail != PartyDetail::NameOnly {
-        if let Some(vat_id) = &party.vat_id {
+    if level != DetailLevel::NameOnly {
+        if let Some(vat_id) = &details.vat_id {
             let _ = write!(
                 xml,
                 r#"<ram:SpecifiedTaxRegistration><ram:ID schemeID="VA">{}</ram:ID></ram:SpecifiedTaxRegistration>"#,
@@ -265,7 +266,7 @@ fn party(xml: &mut String, element: &str, party: &Party, detail: PartyDetail) {
             );
         }
 
-        if let Some(tax_number) = &party.tax_number {
+        if let Some(tax_number) = &details.tax_number {
             let _ = write!(
                 xml,
                 r#"<ram:SpecifiedTaxRegistration><ram:ID schemeID="FC">{}</ram:ID></ram:SpecifiedTaxRegistration>"#,
@@ -300,7 +301,7 @@ fn delivery(xml: &mut String, invoice: &Invoice, profile: Profile) {
 }
 
 /// Currency, payment, tax breakdown and the totals.
-fn settlement(xml: &mut String, issuer: &Issuer, invoice: &Invoice, profile: Profile) {
+fn settlement(xml: &mut String, identity: &Identity, invoice: &Invoice, profile: Profile) {
     let _ = write!(
         xml,
         concat!(
@@ -311,7 +312,7 @@ fn settlement(xml: &mut String, issuer: &Issuer, invoice: &Invoice, profile: Pro
     );
 
     if profile >= Profile::Basic
-        && let Some(payment) = &issuer.payment
+        && let Some(payment) = &identity.payment
     {
         let _ = write!(
             xml,
@@ -512,9 +513,9 @@ mod tests {
 
     const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/");
 
-    fn example() -> (Issuer, Invoice) {
-        let issuer = std::fs::read_to_string(format!("{ASSETS}brand/issuer.json"))
-            .expect("sample issuer must exist");
+    fn example() -> (Identity, Invoice) {
+        let identity = std::fs::read_to_string(format!("{ASSETS}brand/identity.json"))
+            .expect("sample identity must exist");
 
         let request =
             std::fs::read_to_string(format!("{ASSETS}templates/invoice/__data/request.json"))
@@ -524,7 +525,8 @@ mod tests {
             serde_json::from_str(&request).expect("example request must be json");
 
         (
-            serde_json::from_str(&issuer).expect("sample issuer must match the issuer schema"),
+            serde_json::from_str(&identity)
+                .expect("sample identity must match the identity schema"),
             serde_json::from_value(request["data"].clone())
                 .expect("request data must match the invoice schema"),
         )
@@ -532,10 +534,10 @@ mod tests {
 
     #[test]
     fn example_is_valid_for_en16931() {
-        let (issuer, invoice) = example();
+        let (identity, invoice) = example();
 
         let problems = invoice
-            .validate(&issuer, Profile::En16931)
+            .validate(&identity, Profile::En16931)
             .err()
             .map(|error| error.problems)
             .unwrap_or_default();
@@ -547,8 +549,8 @@ mod tests {
     /// hand. The real check is that validator, not an assertion here.
     #[test]
     fn writes_factur_x_xml() {
-        let (issuer, invoice) = example();
-        let xml = generate(&issuer, &invoice, Profile::En16931);
+        let (identity, invoice) = example();
+        let xml = generate(&identity, &invoice, Profile::En16931);
 
         std::fs::write(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/factur-x.xml"),
@@ -568,11 +570,11 @@ mod tests {
     /// merely omitting them.
     #[test]
     fn writes_every_profile() {
-        let (issuer, invoice) = example();
+        let (identity, invoice) = example();
 
         for profile in [Profile::Minimum, Profile::Basic, Profile::En16931] {
             let name = profile.conformance_level().replace(' ', "");
-            let xml = generate(&issuer, &invoice, profile);
+            let xml = generate(&identity, &invoice, profile);
 
             std::fs::write(
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -585,7 +587,7 @@ mod tests {
 
     use crate::core::invoice::{
         Payment, Period,
-        tests::{invoice as base_invoice, issuer as base_issuer},
+        tests::{identity as base_identity, invoice as base_invoice},
     };
 
     fn dec(mantissa: i64, scale: u32) -> Decimal {
@@ -594,10 +596,10 @@ mod tests {
 
     /// Every optional field set. The base fixture leaves them empty, so the two
     /// together cover both sides of each `Option`.
-    fn maximal() -> (Issuer, Invoice) {
-        let mut issuer = base_issuer();
-        issuer.seller.tax_number = Some("013/815/00815".to_owned());
-        issuer.payment = Some(Payment {
+    fn maximal() -> (Identity, Invoice) {
+        let mut identity = base_identity();
+        identity.business.tax_number = Some("013/815/00815".to_owned());
+        identity.payment = Some(Payment {
             method: "58".to_owned(),
             iban: Some("DE02120300000000202051".to_owned()),
             bic: Some("BYLADEM1001".to_owned()),
@@ -612,14 +614,14 @@ mod tests {
             from: "2026-07-01".to_owned(),
             to: "2026-07-31".to_owned(),
         });
-        invoice.buyer.vat_id = Some("DE987654321".to_owned());
+        invoice.customer.vat_id = Some("DE987654321".to_owned());
         invoice.lines[0].id = Some("POS-1".to_owned());
         invoice.lines[0].description = Some("Two hours".to_owned());
         invoice.totals.paid = dec(1900, 2);
         invoice.totals.due = dec(10000, 2);
         invoice.totals.breakdown[0].exemption_reason = Some("n/a".to_owned());
 
-        (issuer, invoice)
+        (identity, invoice)
     }
 
     // -----------------------------------------------------------------------
@@ -628,8 +630,8 @@ mod tests {
 
     #[test]
     fn writes_every_optional_field() {
-        let (issuer, invoice) = maximal();
-        let xml = generate(&issuer, &invoice, Profile::En16931);
+        let (identity, invoice) = maximal();
+        let xml = generate(&identity, &invoice, Profile::En16931);
 
         assert!(xml.contains("<ram:IncludedNote><ram:Content>Delivered<"));
         assert!(xml.contains("<ram:LineID>POS-1</ram:LineID>"));
@@ -649,7 +651,7 @@ mod tests {
     /// be absent rather than empty.
     #[test]
     fn omits_every_optional_field() {
-        let xml = generate(&base_issuer(), &base_invoice(), Profile::En16931);
+        let xml = generate(&base_identity(), &base_invoice(), Profile::En16931);
 
         assert!(!xml.contains("<ram:IncludedNote>"));
         assert!(!xml.contains("<ram:Description>"));
@@ -669,10 +671,10 @@ mod tests {
     /// date inside it is not.
     #[test]
     fn writes_terms_without_a_due_date() {
-        let (issuer, mut invoice) = maximal();
+        let (identity, mut invoice) = maximal();
         invoice.due = None;
 
-        let xml = generate(&issuer, &invoice, Profile::En16931);
+        let xml = generate(&identity, &invoice, Profile::En16931);
 
         assert!(xml.contains("<ram:SpecifiedTradePaymentTerms>"));
         assert!(!xml.contains("<ram:DueDateDateTime>"));
@@ -681,8 +683,8 @@ mod tests {
     /// Payment means without an IBAN -- cash or card.
     #[test]
     fn writes_payment_means_without_an_iban() {
-        let (mut issuer, invoice) = maximal();
-        issuer.payment = Some(Payment {
+        let (mut identity, invoice) = maximal();
+        identity.payment = Some(Payment {
             method: "10".to_owned(),
             iban: None,
             bic: None,
@@ -690,7 +692,7 @@ mod tests {
             reference: None,
         });
 
-        let xml = generate(&issuer, &invoice, Profile::En16931);
+        let xml = generate(&identity, &invoice, Profile::En16931);
 
         assert!(xml.contains("<ram:SpecifiedTradeSettlementPaymentMeans>"));
         assert!(!xml.contains("<ram:IBANID>"));
@@ -704,8 +706,8 @@ mod tests {
     /// still has to come out stripped.
     #[test]
     fn strips_everything_minimum_forbids() {
-        let (issuer, invoice) = maximal();
-        let xml = generate(&issuer, &invoice, Profile::Minimum);
+        let (identity, invoice) = maximal();
+        let xml = generate(&identity, &invoice, Profile::Minimum);
 
         assert!(!xml.contains("<ram:IncludedSupplyChainTradeLineItem>"));
         assert!(!xml.contains("<ram:IncludedNote>"));
@@ -721,18 +723,18 @@ mod tests {
         );
     }
 
-    /// Under MINIMUM the seller keeps country and tax registration, the buyer
-    /// is reduced to a name.
+    /// Under MINIMUM the business keeps country and tax registration, the
+    /// customer is reduced to a name.
     #[test]
-    fn reduces_both_parties_under_minimum() {
-        let (issuer, invoice) = maximal();
-        let xml = generate(&issuer, &invoice, Profile::Minimum);
+    fn reduces_billing_details_under_minimum() {
+        let (identity, invoice) = maximal();
+        let xml = generate(&identity, &invoice, Profile::Minimum);
 
         let seller = xml
             .split("<ram:SellerTradeParty>")
             .nth(1)
             .and_then(|rest| rest.split("</ram:SellerTradeParty>").next())
-            .expect("seller party");
+            .expect("seller element");
 
         assert!(seller.contains("<ram:CountryID>DE</ram:CountryID>"));
         assert!(!seller.contains("<ram:LineOne>"));
@@ -742,7 +744,7 @@ mod tests {
             .split("<ram:BuyerTradeParty>")
             .nth(1)
             .and_then(|rest| rest.split("</ram:BuyerTradeParty>").next())
-            .expect("buyer party");
+            .expect("buyer element");
 
         assert!(!buyer.contains("<ram:PostalTradeAddress>"));
         assert!(!buyer.contains("<ram:SpecifiedTaxRegistration>"));

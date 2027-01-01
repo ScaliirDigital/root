@@ -10,12 +10,12 @@ use crate::{
         styles,
         template::{StarterFile, broken, show, upload, write_files},
     },
-    core::{Files, ISSUER, LOGO},
+    core::{Files, IDENTITY, LOGO},
 };
 
 /// The example company. The tests render the built-in invoice template with it.
 const SAMPLE: &[StarterFile] = &[
-    (ISSUER, include_bytes!("../../assets/brand/issuer.json")),
+    (IDENTITY, include_bytes!("../../assets/brand/identity.json")),
     (LOGO, include_bytes!("../../assets/brand/logo.svg")),
 ];
 
@@ -37,7 +37,7 @@ Examples:
   document brand check ./brand
 ")]
     Check {
-        /// Directory with `issuer.json` and `logo.svg`.
+        /// Directory with `identity.json` and `logo.svg`.
         directory: PathBuf,
     },
 
@@ -52,7 +52,7 @@ Examples:
   test \"$(document brand hash ./brand)\" = \"$(document brand get acme 1 | jq -r .content_hash)\"
 ")]
     Hash {
-        /// Directory with `issuer.json` and `logo.svg`.
+        /// Directory with `identity.json` and `logo.svg`.
         directory: PathBuf,
     },
 
@@ -68,7 +68,7 @@ Examples:
         /// Stable identifier of the brand.
         brand_id: String,
 
-        /// Directory with `issuer.json` and `logo.svg`.
+        /// Directory with `identity.json` and `logo.svg`.
         directory: PathBuf,
 
         /// Document server base URL.

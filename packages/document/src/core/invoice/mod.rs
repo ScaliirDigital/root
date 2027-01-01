@@ -17,13 +17,13 @@ pub mod factur_x;
 
 /// What belongs to the brand rather than to any one invoice.
 ///
-/// The issuer's own details are fixed at publish time and covered by the
-/// content hash: moving offices or changing bank means a new brand version,
+/// The business and its payment details are fixed at publish time and covered by
+/// the content hash: moving offices or changing bank means a new brand version,
 /// which is exactly what reproducing an old invoice requires.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Issuer {
-    pub seller: Party,
+pub struct Identity {
+    pub business: BillingDetails,
     pub payment: Option<Payment>,
 }
 
@@ -49,7 +49,7 @@ pub struct Invoice {
     /// BG-14: billing period covered by this invoice.
     pub period: Option<Period>,
 
-    pub buyer: Party,
+    pub customer: BillingDetails,
 
     /// BG-25: at least one line.
     pub lines: Vec<Line>,
@@ -73,7 +73,7 @@ pub struct Period {
 /// BG-4 (seller) / BG-7 (buyer).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Party {
+pub struct BillingDetails {
     /// BT-27 / BT-44: registered legal name.
     pub name: String,
     pub address: Address,
@@ -89,8 +89,8 @@ pub struct Party {
     pub phone: Option<String>,
 }
 
-impl Party {
-    /// Checks the rules that hold for a seller and a buyer at every profile.
+impl BillingDetails {
+    /// Checks the rules that hold for a business and a customer at every profile.
     pub fn check(&self, side: &str, problems: &mut Vec<String>) {
         if self.name.trim().is_empty() {
             problems.push(format!("`{side}.name` is empty"));
@@ -161,7 +161,7 @@ pub struct Tax {
 }
 
 /// BG-22: document totals. Sent rather than derived -- the invoice states what
-/// the seller claims, and validation checks the arithmetic against the lines.
+/// the business claims, and validation checks the arithmetic against the lines.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Totals {
@@ -249,11 +249,11 @@ impl Invoice {
     /// # Errors
     ///
     /// [`InvalidInvoice`] carrying every problem found.
-    pub fn validate(&self, issuer: &Issuer, profile: Profile) -> Result<(), InvalidInvoice> {
+    pub fn validate(&self, identity: &Identity, profile: Profile) -> Result<(), InvalidInvoice> {
         let mut problems = Vec::new();
 
         self.check_header(&mut problems);
-        self.check_parties(issuer, profile, &mut problems);
+        self.check_billing_details(identity, profile, &mut problems);
         self.check_lines(&mut problems);
         self.check_totals(&mut problems);
 
@@ -307,24 +307,30 @@ impl Invoice {
         }
     }
 
-    fn check_parties(&self, issuer: &Issuer, profile: Profile, problems: &mut Vec<String>) {
-        issuer.seller.check("seller", problems);
-        self.buyer.check("buyer", problems);
+    fn check_billing_details(
+        &self,
+        identity: &Identity,
+        profile: Profile,
+        problems: &mut Vec<String>,
+    ) {
+        identity.business.check("business", problems);
+        self.customer.check("customer", problems);
 
-        // A seller charging VAT has to be identifiable for it.
+        // A business charging VAT has to be identifiable for it.
         if profile >= Profile::En16931
-            && issuer.seller.vat_id.is_none()
-            && issuer.seller.tax_number.is_none()
+            && identity.business.vat_id.is_none()
+            && identity.business.tax_number.is_none()
         {
-            problems.push("`seller` needs either `vat_id` or `tax_number`".to_owned());
+            problems.push("`business` needs either `vat_id` or `tax_number`".to_owned());
         }
 
-        // Reverse charge shifts the liability to the buyer, which only works if
-        // the buyer is identified.
+        // Reverse charge shifts the liability to the customer, which only works
+        // if the customer is identified.
         let reverse_charge = self.lines.iter().any(|line| line.tax.category == "AE");
 
-        if reverse_charge && self.buyer.vat_id.is_none() {
-            problems.push("`buyer.vat_id` is required when a line uses category `AE`".to_owned());
+        if reverse_charge && self.customer.vat_id.is_none() {
+            problems
+                .push("`customer.vat_id` is required when a line uses category `AE`".to_owned());
         }
     }
 
@@ -507,9 +513,9 @@ mod tests {
         }
     }
 
-    pub(crate) fn issuer() -> Issuer {
-        Issuer {
-            seller: Party {
+    pub(crate) fn identity() -> Identity {
+        Identity {
+            business: BillingDetails {
                 name: "Seller GmbH".to_owned(),
                 address: address(),
                 vat_id: Some("DE123456789".to_owned()),
@@ -532,7 +538,7 @@ mod tests {
             due: Some("2026-09-10".to_owned()),
             currency: "EUR".to_owned(),
             period: None,
-            buyer: Party {
+            customer: BillingDetails {
                 name: "Buyer AG".to_owned(),
                 address: address(),
                 vat_id: None,
@@ -577,7 +583,7 @@ mod tests {
 
     fn problems(invoice: &Invoice, profile: Profile) -> Vec<String> {
         invoice
-            .validate(&issuer(), profile)
+            .validate(&identity(), profile)
             .expect_err("invoice should be rejected")
             .problems
     }
@@ -601,7 +607,7 @@ mod tests {
     fn accepts_a_complete_invoice() {
         for profile in [Profile::Minimum, Profile::Basic, Profile::En16931] {
             invoice()
-                .validate(&issuer(), profile)
+                .validate(&identity(), profile)
                 .expect("fixture should be valid at every profile");
         }
     }
@@ -617,7 +623,7 @@ mod tests {
         invoice.totals.due = dec(10000, 2);
 
         invoice
-            .validate(&issuer(), Profile::Basic)
+            .validate(&identity(), Profile::Basic)
             .expect("breakdown is only required from EN 16931 on");
     }
 
@@ -636,7 +642,7 @@ mod tests {
         invoice.number = String::new();
 
         let error = invoice
-            .validate(&issuer(), Profile::Basic)
+            .validate(&identity(), Profile::Basic)
             .expect_err("empty number");
 
         assert_eq!(error.profile, Profile::Basic);
@@ -693,7 +699,7 @@ mod tests {
         });
 
         invoice
-            .validate(&issuer(), Profile::En16931)
+            .validate(&identity(), Profile::En16931)
             .expect("a well-formed period is fine");
     }
 
@@ -721,31 +727,31 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Parties
+    // Billing details
     // -----------------------------------------------------------------------
 
     #[test]
-    fn rejects_a_buyer_without_a_name() {
+    fn rejects_a_customer_without_a_name() {
         let mut invoice = invoice();
-        invoice.buyer.name = " ".to_owned();
+        invoice.customer.name = " ".to_owned();
 
-        rejects(&invoice, "`buyer.name` is empty");
+        rejects(&invoice, "`customer.name` is empty");
     }
 
     #[test]
-    fn rejects_a_seller_without_a_name() {
-        let mut issuer = issuer();
-        issuer.seller.name = String::new();
+    fn rejects_a_business_without_a_name() {
+        let mut identity = identity();
+        identity.business.name = String::new();
 
         let problems = invoice()
-            .validate(&issuer, Profile::En16931)
-            .expect_err("empty seller name")
+            .validate(&identity, Profile::En16931)
+            .expect_err("empty business name")
             .problems;
 
         assert!(
             problems
                 .iter()
-                .any(|p| p.contains("`seller.name` is empty"))
+                .any(|p| p.contains("`business.name` is empty"))
         );
     }
 
@@ -753,29 +759,29 @@ mod tests {
     fn rejects_a_country_that_is_not_iso_3166() {
         for country in ["DEU", "de"] {
             let mut invoice = invoice();
-            invoice.buyer.address.country = country.to_owned();
+            invoice.customer.address.country = country.to_owned();
 
-            rejects(&invoice, "`buyer.address.country` is not an ISO 3166-1");
+            rejects(&invoice, "`customer.address.country` is not an ISO 3166-1");
         }
     }
 
     #[test]
     fn rejects_an_empty_city() {
         let mut invoice = invoice();
-        invoice.buyer.address.city = "\t".to_owned();
+        invoice.customer.address.city = "\t".to_owned();
 
-        rejects(&invoice, "`buyer.address.city` is empty");
+        rejects(&invoice, "`customer.address.city` is empty");
     }
 
     #[test]
-    fn requires_a_seller_tax_identifier_from_en16931() {
-        let mut issuer = issuer();
-        issuer.seller.vat_id = None;
-        issuer.seller.tax_number = None;
+    fn requires_a_business_tax_identifier_from_en16931() {
+        let mut identity = identity();
+        identity.business.vat_id = None;
+        identity.business.tax_number = None;
 
         let problems = invoice()
-            .validate(&issuer, Profile::En16931)
-            .expect_err("seller needs a tax identifier")
+            .validate(&identity, Profile::En16931)
+            .expect_err("business needs a tax identifier")
             .problems;
 
         assert!(
@@ -784,27 +790,27 @@ mod tests {
                 .any(|p| p.contains("`vat_id` or `tax_number`"))
         );
 
-        // Below EN 16931 the same seller is acceptable.
+        // Below EN 16931 the same business is acceptable.
         invoice()
-            .validate(&issuer, Profile::Basic)
+            .validate(&identity, Profile::Basic)
             .expect("only EN 16931 demands a tax identifier");
     }
 
     #[test]
-    fn accepts_a_seller_identified_by_tax_number() {
-        let mut issuer = issuer();
-        issuer.seller.vat_id = None;
-        issuer.seller.tax_number = Some("013/815/00815".to_owned());
+    fn accepts_a_business_identified_by_tax_number() {
+        let mut identity = identity();
+        identity.business.vat_id = None;
+        identity.business.tax_number = Some("013/815/00815".to_owned());
 
         invoice()
-            .validate(&issuer, Profile::En16931)
-            .expect("a tax number identifies the seller too");
+            .validate(&identity, Profile::En16931)
+            .expect("a tax number identifies the business too");
     }
 
-    /// Reverse charge moves the liability to the buyer, so the buyer has to be
-    /// identifiable for VAT.
+    /// Reverse charge moves the liability to the customer, so the customer has to
+    /// be identifiable for VAT.
     #[test]
-    fn requires_a_buyer_vat_id_for_reverse_charge() {
+    fn requires_a_customer_vat_id_for_reverse_charge() {
         let mut invoice = invoice();
         invoice.lines[0].tax = Tax {
             category: "AE".to_owned(),
@@ -822,13 +828,13 @@ mod tests {
             exemption_reason: Some("Reverse charge".to_owned()),
         }];
 
-        rejects(&invoice, "`buyer.vat_id` is required");
+        rejects(&invoice, "`customer.vat_id` is required");
 
-        invoice.buyer.vat_id = Some("DE987654321".to_owned());
+        invoice.customer.vat_id = Some("DE987654321".to_owned());
 
         invoice
-            .validate(&issuer(), Profile::En16931)
-            .expect("an identified buyer can take the liability");
+            .validate(&identity(), Profile::En16931)
+            .expect("an identified customer can take the liability");
     }
 
     // -----------------------------------------------------------------------
@@ -946,7 +952,7 @@ mod tests {
         invoice.totals.due = dec(10000, 2);
 
         invoice
-            .validate(&issuer(), Profile::En16931)
+            .validate(&identity(), Profile::En16931)
             .expect("due is gross minus paid");
     }
 
@@ -964,7 +970,7 @@ mod tests {
         invoice.terms = Some("Net 30".to_owned());
 
         invoice
-            .validate(&issuer(), Profile::En16931)
+            .validate(&identity(), Profile::En16931)
             .expect("payment terms stand in for a due date");
     }
 
@@ -1003,7 +1009,7 @@ mod tests {
             rate: Decimal::ZERO,
             exemption_reason: Some("Exempt".to_owned()),
         };
-        invoice.buyer.vat_id = Some("DE987654321".to_owned());
+        invoice.customer.vat_id = Some("DE987654321".to_owned());
         invoice.totals.tax = Decimal::ZERO;
         invoice.totals.gross = dec(10000, 2);
         invoice.totals.due = dec(10000, 2);

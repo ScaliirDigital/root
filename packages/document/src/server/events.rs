@@ -17,7 +17,7 @@
 //!   GET  /templates                         what is published
 //!   GET  /templates/{id}/{version}          the manifest of one version
 //!
-//!   POST /brands/{id}                       publish an issuer and a logo
+//!   POST /brands/{id}                       publish an identity and a logo
 //!   GET  /brands                            what is published
 //!   GET  /brands/{id}/{version}             the manifest of one version
 //!

@@ -8,7 +8,7 @@
 //! The module is split by what runs where:
 //!   - [`files`]    what the compiler may see: an immutable, content-addressed
 //!     set of virtual files
-//!   - [`brand`]    the issuer's details and logo, checked on their own or added to
+//!   - [`brand`]    the identity and the logo, checked on their own or added to
 //!     those files
 //!   - [`engine`]   turning those files plus data into a PDF
 //!   - [`protocol`] the wire format between server and worker
@@ -32,10 +32,10 @@ mod profile;
 mod protocol;
 mod zugferd;
 
-pub use brand::{ISSUER, LOGO};
+pub use brand::{IDENTITY, LOGO};
 pub use engine::{CompileError, Document, Engine, Pdf, RENDERER, RenderOptions};
 pub use files::{Files, MAX_FILE_BYTES, MAX_FILES, REQUEST};
-pub use invoice::{Invoice, Issuer, factur_x};
+pub use invoice::{Identity, Invoice, factur_x};
 pub use process::{Limits, compile, initialize, run_worker, shutdown, start};
 pub use profile::Profile;
 pub use protocol::Job;
@@ -126,16 +126,16 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
 
     // An invoice is not just a rendered template: the data has to hold up as an
     // invoice before anything is produced from it, and the XML is generated
-    // from the same data and issuer the page is drawn from, so the two cannot
+    // from the same data and identity the page is drawn from, so the two cannot
     // disagree.
     let xml = match document.as_ref() {
         None => None,
         Some(spec) => {
             let DocumentKind::Invoice = spec.kind;
 
-            let path = format!("brand/{ISSUER}");
+            let path = format!("brand/{IDENTITY}");
 
-            let issuer: Issuer = match request.files.content.get(&path) {
+            let identity: Identity = match request.files.content.get(&path) {
                 Some(bytes) => serde_json::from_slice(bytes).map_err(|error| {
                     // A published brand was checked, so this is the template's
                     // own file: not something the caller can do anything about.
@@ -143,7 +143,7 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
                 })?,
                 None => {
                     return Err(Error::InvalidData(vec![format!(
-                        "an invoice needs an issuer: select a brand, or publish the template with its own `{path}`"
+                        "an invoice needs an identity: select a brand, or publish the template with its own `{path}`"
                     )]));
                 }
             };
@@ -152,10 +152,10 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
                 .map_err(|error| Error::InvalidData(vec![error.to_string()]))?;
 
             invoice
-                .validate(&issuer, spec.profile)
+                .validate(&identity, spec.profile)
                 .map_err(|error| Error::InvalidData(error.problems))?;
 
-            Some(factur_x::generate(&issuer, &invoice, spec.profile))
+            Some(factur_x::generate(&identity, &invoice, spec.profile))
         }
     };
 
