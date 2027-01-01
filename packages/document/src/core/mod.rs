@@ -8,7 +8,8 @@
 //! The module is split by what runs where:
 //!   - [`files`]    what the compiler may see: an immutable, content-addressed
 //!     set of virtual files
-//!   - [`brand`]    the issuer's details and logo, added to those files
+//!   - [`brand`]    the issuer's details and logo, checked on their own or added to
+//!     those files
 //!   - [`engine`]   turning those files plus data into a PDF
 //!   - [`protocol`] the wire format between server and worker
 //!   - [`process`]  the server and child side: worker pool plus one engine per worker

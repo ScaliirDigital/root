@@ -184,13 +184,13 @@ pub(crate) fn run(command: Command) -> ExitCode {
             entrypoint,
         } => hash(&directory, &entrypoint),
 
-        Command::List { server } => list(&server),
+        Command::List { server } => show(&server, "/templates"),
 
         Command::Get {
             template_id,
             version,
             server,
-        } => get(&template_id, version, &server),
+        } => show(&server, &format!("/templates/{template_id}/{version}")),
 
         Command::Init {
             directory,
@@ -322,11 +322,11 @@ fn hash(directory: &Path, entrypoint: &Path) -> ExitCode {
     }
 }
 
-/// Prints the verdict for a rejected template.
+/// Prints the verdict for a rejected template or brand.
 ///
 /// Same shape however far the run got, so the last line is the answer and a
 /// build log can be read without knowing where it stopped.
-fn broken(directory: &Path, errors: &[String], warnings: &[String]) -> ExitCode {
+pub(crate) fn broken(directory: &Path, errors: &[String], warnings: &[String]) -> ExitCode {
     for warning in warnings {
         eprintln!("warning: {warning}");
     }
@@ -386,13 +386,29 @@ fn publish(
         return broken(directory, &[format!("{}: {error}", path.display())], &[]);
     }
 
-    let mut form = reqwest::blocking::multipart::Form::new()
+    let form = reqwest::blocking::multipart::Form::new()
         .text("entrypoint", files.entrypoint.clone())
         .part(
             "fixture",
             reqwest::blocking::multipart::Part::bytes(request).file_name(REQUEST),
         );
 
+    upload("templates", template_id, directory, server, form, files)
+}
+
+/// Adds checked files to `form`, sends it to `/{collection}/{id}`, and prints
+/// the version.
+///
+/// The server checks the files again and assigns the version. A rejection there
+/// comes back as diagnostics, not as a mystery.
+pub(crate) fn upload(
+    collection: &str,
+    id: &str,
+    directory: &Path,
+    server: &str,
+    mut form: reqwest::blocking::multipart::Form,
+    files: Files,
+) -> ExitCode {
     for (path, bytes) in files.content {
         form = form.part(
             "file",
@@ -400,7 +416,7 @@ fn publish(
         );
     }
 
-    let url = format!("{}/templates/{template_id}", server.trim_end_matches('/'));
+    let url = format!("{}/{collection}/{id}", server.trim_end_matches('/'));
     let mut request = reqwest::blocking::Client::new().post(&url).multipart(form);
 
     // Same variable the server reads, so a configured shell needs no flag.
@@ -443,7 +459,7 @@ fn publish(
     };
 
     println!(
-        "{}  {template_id} v{} ({})",
+        "{}  {id} v{} ({})",
         styles::ok("PUBLISHED"),
         published.version,
         &published.content_hash[..12],
@@ -452,56 +468,22 @@ fn publish(
     ExitCode::SUCCESS
 }
 
-fn list(server: &str) -> ExitCode {
-    match fetch(server, "/templates") {
-        Ok(body) => print_json(&body),
-        Err(message) => {
-            eprintln!("error: {message}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Prints a response as indented JSON.
+/// Prints what the server answers as indented JSON.
 ///
 /// The server's shape is the shape: reformatting it here would mean keeping a
 /// second view of a schema that still moves, and it would break `| jq`.
-fn print_json(body: &str) -> ExitCode {
-    match serde_json::from_str::<serde_json::Value>(body) {
+pub(crate) fn show(server: &str, path: &str) -> ExitCode {
+    let body = fetch(server, path).and_then(|body| {
+        serde_json::from_str::<serde_json::Value>(&body).map_err(|error| error.to_string())
+    });
+
+    match body {
         Ok(value) => {
             println!("{value:#}");
             ExitCode::SUCCESS
         }
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Prints the manifest as it came back, indented.
-///
-/// No reformatting into a table: the manifest is the record of what a version
-/// is, and reshaping it here would mean maintaining a second view of a schema
-/// that is still moving.
-fn get(template_id: &str, version: u32, server: &str) -> ExitCode {
-    let path = format!("/templates/{template_id}/{version}");
-
-    let body = match fetch(server, &path) {
-        Ok(body) => body,
         Err(message) => {
             eprintln!("error: {message}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match serde_json::from_str::<serde_json::Value>(&body) {
-        Ok(value) => {
-            println!("{value:#}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
             ExitCode::FAILURE
         }
     }

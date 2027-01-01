@@ -22,11 +22,6 @@ impl Files {
     /// [`FilesError::Brand`] if the brand is invalid or the template already
     /// contains another one, and the errors of [`Files::read_dir`].
     pub fn add_brand(&mut self, root: &Path, directory: &Path) -> Result<(), FilesError> {
-        let invalid = |path: &Path, problem: String| FilesError::Brand {
-            path: path.display().to_string(),
-            problem,
-        };
-
         if self.content.keys().any(|path| path.starts_with("brand/"))
             && fs::canonicalize(root.join("brand")).ok() != fs::canonicalize(directory).ok()
         {
@@ -36,6 +31,20 @@ impl Files {
             ));
         }
 
+        for (name, bytes) in Self::read_brand(directory)?.content {
+            self.content.insert(format!("brand/{name}"), bytes);
+        }
+
+        Ok(())
+    }
+
+    /// Reads the brand in `directory` and checks it completely.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Brand`] if the brand is invalid, and the errors of
+    /// [`Files::read_dir`].
+    pub fn read_brand(directory: &Path) -> Result<Self, FilesError> {
         let entries = fs::read_dir(directory)
             .and_then(Iterator::collect::<io::Result<Vec<_>>>)
             .map_err(|error| invalid(directory, error.to_string()))?;
@@ -47,38 +56,71 @@ impl Files {
             let hidden = name.as_encoded_bytes().starts_with(b".");
 
             if !hidden && ((name != ISSUER && name != LOGO) || entry.path().is_dir()) {
-                return Err(invalid(
-                    &entry.path(),
-                    format!("a brand contains only the files `{ISSUER}` and `{LOGO}`"),
-                ));
+                return Err(additional(&entry.path()));
             }
         }
 
         let mut content = BTreeMap::new();
         collect(directory, directory, &mut content)?;
 
-        for name in [ISSUER, LOGO] {
-            if !content.contains_key(name) {
-                return Err(invalid(&directory.join(name), "file is missing".to_owned()));
-            }
-        }
+        let brand = Self {
+            entrypoint: String::new(),
+            content,
+        };
 
-        check_issuer(&content[ISSUER])
-            .map_err(|problem| invalid(&directory.join(ISSUER), problem))?;
+        brand.check_brand(directory)?;
 
-        if !is_svg(&content[LOGO]) {
+        if !is_svg(&brand.content[LOGO]) {
             return Err(invalid(
                 &directory.join(LOGO),
                 "not an SVG image".to_owned(),
             ));
         }
 
-        for (name, bytes) in content {
-            self.content.insert(format!("brand/{name}"), bytes);
+        Ok(brand)
+    }
+
+    /// Checks what a server has to rely on. It leaves the logo alone, because
+    /// decoding an uploaded image is work a caller could make expensive.
+    ///
+    /// `directory` only locates the files in an error; an upload has none.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Brand`] for a missing or additional file or an invalid
+    /// issuer.
+    pub fn check_brand(&self, directory: &Path) -> Result<(), FilesError> {
+        for name in [ISSUER, LOGO] {
+            if !self.content.contains_key(name) {
+                return Err(invalid(&directory.join(name), "file is missing".to_owned()));
+            }
         }
 
-        Ok(())
+        if let Some(path) = self
+            .content
+            .keys()
+            .find(|path| *path != ISSUER && *path != LOGO)
+        {
+            return Err(additional(&directory.join(path)));
+        }
+
+        check_issuer(&self.content[ISSUER])
+            .map_err(|problem| invalid(&directory.join(ISSUER), problem))
     }
+}
+
+fn invalid(path: &Path, problem: String) -> FilesError {
+    FilesError::Brand {
+        path: path.display().to_string(),
+        problem,
+    }
+}
+
+fn additional(path: &Path) -> FilesError {
+    invalid(
+        path,
+        format!("a brand contains only the files `{ISSUER}` and `{LOGO}`"),
+    )
 }
 
 fn check_issuer(bytes: &[u8]) -> Result<(), String> {

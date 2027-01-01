@@ -16,6 +16,10 @@
 //!   GET  /templates                         what is published
 //!   GET  /templates/{id}/{version}          the manifest of one version
 //!
+//!   POST /brands/{id}                       publish an issuer and a logo
+//!   GET  /brands                            what is published
+//!   GET  /brands/{id}/{version}             the manifest of one version
+//!
 //! Transport stays here. Rendering, validation and document-specific work live
 //! behind the core facade.
 
@@ -33,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     core::{self, DocumentSpec, Files, MAX_FILE_BYTES, MAX_FILES},
     server::runtime::ServerState,
-    storage::{Manifest, Version, VersionSummary},
+    storage::{Id, Manifest, Version, VersionSummary},
 };
 
 // ---------------------------------------------------------------------------
@@ -174,10 +178,11 @@ pub async fn render_adhoc(
 // Publish
 // ---------------------------------------------------------------------------
 
-/// A template is published together with the fixture it is validated against.
+/// A template is uploaded together with the fixture it is compiled against.
 ///
-/// No fixture, no publish -- otherwise "it compiles" is the only guarantee you
-/// have, and that is not much of one.
+/// No fixture, no publish -- without sample data there is nothing to compile a
+/// template with. It serves only that check: the published version does not
+/// retain it.
 pub struct PublishRequest {
     pub files: Files,
     /// Representative sample data. Should exercise the awkward cases: long
@@ -202,7 +207,8 @@ impl<S: Send + Sync> FromRequest<S> for PublishRequest {
 
 #[derive(Serialize)]
 pub struct PublishResponse {
-    pub template_id: String,
+    #[serde(flatten)]
+    pub id: Id,
     pub content_hash: String,
     pub accepted: bool,
 
@@ -219,18 +225,15 @@ pub struct PublishResponse {
 
 /// Validate first, store only on success. Diagnostics come back either way, so
 /// the caller can fix the template without guessing.
-///
-/// A rejected template is the caller's input, not a server fault, so it answers
-/// 422 -- the status alone is enough to branch on, without parsing the body.
 pub async fn publish_template(
     State(state): State<ServerState>,
-    Path(template_id): Path<String>,
+    Path(id): Path<String>,
     request: PublishRequest,
 ) -> (StatusCode, Json<PublishResponse>) {
     let validation = core::validate_template(&request.files, &request.fixture, state.limits).await;
 
-    let mut response = PublishResponse {
-        template_id: template_id.clone(),
+    let response = PublishResponse {
+        id: Id::Template(id),
         content_hash: validation.content_hash,
         accepted: validation.accepted,
         version: None,
@@ -238,24 +241,52 @@ pub async fn publish_template(
         warnings: validation.warnings,
     };
 
+    publish(&state, &request.files, response).await
+}
+
+/// Checked, but not compiled: a brand renders only as part of a template.
+pub async fn publish_brand(
+    State(state): State<ServerState>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Result<(StatusCode, Json<PublishResponse>), ErrorResponse> {
+    let files = Form::read(request).await?.into_files(String::new());
+    let checked = files.check_brand(std::path::Path::new(""));
+
+    let response = PublishResponse {
+        id: Id::Brand(id),
+        content_hash: files.hash().to_string(),
+        accepted: checked.is_ok(),
+        version: None,
+        errors: checked.err().iter().map(ToString::to_string).collect(),
+        warnings: Vec::new(),
+    };
+
+    Ok(publish(&state, &files, response).await)
+}
+
+/// Stores the files if their check accepted them, and completes the response.
+///
+/// Rejected files are the caller's input, not a server fault, so they answer
+/// 422 -- the status alone is enough to branch on, without parsing the body.
+async fn publish(
+    state: &ServerState,
+    files: &Files,
+    mut response: PublishResponse,
+) -> (StatusCode, Json<PublishResponse>) {
     if !response.accepted {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(response));
     }
 
-    // Storing can fail after the template already passed validation. That is a
-    // server fault, not a bad template, so it must not come back as a rejection
-    // -- `accepted: false` would tell the caller to go fix their Typst.
-    match state
-        .storage
-        .publish(&template_id, &request.files, request.fixture)
-        .await
-    {
+    match state.storage.publish(&response.id, files).await {
         Ok(version) => {
             response.version = Some(version);
             (StatusCode::CREATED, Json(response))
         }
+        // A server fault, so it must not answer 422: that would tell the caller
+        // to go fix their files.
         Err(error) => {
-            tracing::error!(%error, template_id, "publish failed after validation");
+            tracing::error!(%error, id = %response.id, "publish failed after validation");
             response.accepted = false;
             response.errors = vec![error.to_string()];
             (StatusCode::INTERNAL_SERVER_ERROR, Json(response))
@@ -291,7 +322,7 @@ pub async fn render(
 ) -> Result<Response, ErrorResponse> {
     let (_manifest, files) = state
         .storage
-        .get(&template_id, version)
+        .get(&Id::Template(template_id.clone()), version)
         .await
         .map_err(|error| ErrorResponse::NotFound(error.to_string()))?;
 
@@ -328,40 +359,62 @@ pub async fn render(
 // ---------------------------------------------------------------------------
 // Browsing
 //
-// Both answer from the index, so neither costs an object access. Enough to see
+// All answer from the index, so none costs an object access. Enough to see
 // what is published and to compare a version against a local bundle; the file
 // contents themselves are only reachable by rendering.
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
-pub struct TemplateSummary {
-    pub template_id: String,
+pub struct Published {
+    #[serde(flatten)]
+    pub id: Id,
     pub versions: Vec<VersionSummary>,
 }
 
-pub async fn list_templates(State(state): State<ServerState>) -> Json<Vec<TemplateSummary>> {
+pub async fn list_templates(State(state): State<ServerState>) -> Json<Vec<Published>> {
+    list(&state, |id| matches!(id, Id::Template(_)))
+}
+
+pub async fn list_brands(State(state): State<ServerState>) -> Json<Vec<Published>> {
+    list(&state, |id| matches!(id, Id::Brand(_)))
+}
+
+fn list(state: &ServerState, wanted: fn(&Id) -> bool) -> Json<Vec<Published>> {
     Json(
         state
             .storage
             .list()
             .into_iter()
-            .map(|(template_id, versions)| TemplateSummary {
-                template_id,
-                versions,
-            })
+            .filter(|(id, _)| wanted(id))
+            .map(|(id, versions)| Published { id, versions })
             .collect(),
     )
 }
 
-/// The manifest for one version: what it contains, what produced it, when.
-/// File contents are not included -- the manifest carries their hashes.
 pub async fn get_template(
     State(state): State<ServerState>,
-    Path((template_id, version)): Path<(String, Version)>,
+    Path((id, version)): Path<(String, Version)>,
+) -> Result<Json<Manifest>, ErrorResponse> {
+    manifest(&state, &Id::Template(id), version)
+}
+
+pub async fn get_brand(
+    State(state): State<ServerState>,
+    Path((id, version)): Path<(String, Version)>,
+) -> Result<Json<Manifest>, ErrorResponse> {
+    manifest(&state, &Id::Brand(id), version)
+}
+
+/// The manifest for one version: what it contains, what produced it, when.
+/// File contents are not included -- the manifest carries their hashes.
+fn manifest(
+    state: &ServerState,
+    id: &Id,
+    version: Version,
 ) -> Result<Json<Manifest>, ErrorResponse> {
     state
         .storage
-        .manifest(&template_id, version)
+        .manifest(id, version)
         .map(Json)
         .map_err(|error| ErrorResponse::NotFound(error.to_string()))
 }

@@ -28,6 +28,10 @@ fn files(body: &[u8]) -> Files {
     }
 }
 
+fn template(id: &str) -> Id {
+    Id::Template(id.to_owned())
+}
+
 fn multi_files() -> Files {
     Files {
         entrypoint: "main.typ".to_owned(),
@@ -76,11 +80,6 @@ fn already_exists(path: &ObjectPath) -> object_store::Error {
 enum Fault {
     #[default]
     None,
-
-    /// The first conditional manifest write loses a race. The object is actually
-    /// committed to the inner store first so `Storage::load()` sees the version
-    /// supposedly published by the competing process.
-    ManifestAlreadyExistsOnce,
 
     /// Every conditional manifest write loses. Used to exhaust `MAX_ATTEMPTS`.
     ManifestAlreadyExistsAlways,
@@ -154,18 +153,6 @@ impl ObjectStore for FaultStore {
     ) -> object_store::Result<PutResult> {
         if Self::is_manifest(location) && opts.mode == PutMode::Create {
             match self.fault {
-                Fault::ManifestAlreadyExistsOnce => {
-                    let attempt = self.manifest_attempts.fetch_add(1, Ordering::SeqCst);
-
-                    if attempt == 0 {
-                        // Simulate another publisher winning exactly this version:
-                        // the manifest exists by the time `Storage::load()` runs.
-                        self.inner.put_opts(location, payload, opts).await?;
-
-                        return Err(already_exists(location));
-                    }
-                }
-
                 Fault::ManifestAlreadyExistsAlways => {
                     self.manifest_attempts.fetch_add(1, Ordering::SeqCst);
 
@@ -278,7 +265,7 @@ fn memory_starts_empty() {
     let storage = Storage::memory();
 
     assert!(storage.list().is_empty());
-    assert_eq!(storage.latest("invoice"), None);
+    assert_eq!(storage.latest(&template("invoice")), None);
 }
 
 #[test]
@@ -472,18 +459,13 @@ async fn s3_connect_reports_unreachable_store() {
 #[test]
 fn manifest_contains_complete_metadata() {
     let files = multi_files();
-    let fixture = serde_json::json!({
-        "language": "de",
-        "customer": "Example"
-    });
 
-    let manifest = Manifest::new("invoice", 7, &files, fixture.clone());
+    let manifest = Manifest::new(&template("invoice"), 7, &files);
 
-    assert_eq!(manifest.template_id, "invoice");
+    assert_eq!(manifest.id, template("invoice"));
     assert_eq!(manifest.version, 7);
     assert_eq!(manifest.entrypoint, "main.typ");
     assert_eq!(manifest.content_hash, files.hash().to_string());
-    assert_eq!(manifest.fixture, fixture);
     assert_eq!(manifest.renderer, RENDERER);
     assert_eq!(manifest.files.len(), 2);
     assert_ne!(manifest.created_at, "");
@@ -505,44 +487,63 @@ async fn publish_starts_at_one_and_increments() {
     let storage = Storage::memory();
 
     let first = storage
-        .publish("invoice", &files(b"one"), serde_json::json!({"n": 1}))
+        .publish(&template("invoice"), &files(b"one"))
         .await
         .expect("publish v1");
 
     let second = storage
-        .publish("invoice", &files(b"two"), serde_json::json!({"n": 2}))
+        .publish(&template("invoice"), &files(b"two"))
         .await
         .expect("publish v2");
 
     assert_eq!(first, 1);
     assert_eq!(second, 2);
-    assert_eq!(storage.latest("invoice"), Some(2));
-    assert_eq!(storage.latest("unknown"), None);
+    assert_eq!(storage.latest(&template("invoice")), Some(2));
+    assert_eq!(storage.latest(&template("unknown")), None);
 }
 
 #[tokio::test]
-async fn identical_publish_is_idempotent() {
+async fn publishing_known_content_returns_its_version() {
     let storage = Storage::memory();
-    let files = files(b"same");
+    let acme = Id::Brand("acme".to_owned());
 
-    let first = storage
-        .publish("invoice", &files, serde_json::json!({"attempt": 1}))
+    for (body, expected) in [(b"a", 1), (b"b", 2), (b"a", 1)] {
+        assert_eq!(
+            storage.publish(&acme, &files(body)).await.expect("publish"),
+            expected
+        );
+    }
+
+    assert_eq!(storage.latest(&acme), Some(2));
+}
+
+#[tokio::test]
+async fn a_brand_and_a_template_with_one_id_are_separate() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = Storage::s3(Arc::clone(&objects));
+
+    let invoice = template("acme");
+    let brand = Id::Brand("acme".to_owned());
+
+    writer
+        .publish(&invoice, &files(b"template"))
         .await
-        .expect("first publish");
-
-    let second = storage
-        .publish("invoice", &files, serde_json::json!({"attempt": 2}))
+        .expect("publish template");
+    writer
+        .publish(&brand, &files(b"brand"))
         .await
-        .expect("second publish");
+        .expect("publish brand");
 
-    assert_eq!(first, 1);
-    assert_eq!(second, 1);
-    assert_eq!(storage.latest("invoice"), Some(1));
+    let reader = Storage::s3(objects);
+    assert_eq!(reader.load().await.expect("load"), 2);
 
-    let manifest = storage.manifest("invoice", 1).expect("manifest");
+    for (id, body) in [(invoice, b"template".as_slice()), (brand, b"brand")] {
+        assert_eq!(reader.latest(&id), Some(1));
 
-    // Republishing identical bytes must not mutate the existing fixture either.
-    assert_eq!(manifest.fixture, serde_json::json!({"attempt": 1}));
+        let (manifest, stored) = reader.get(&id, 1).await.expect("get");
+        assert_eq!(manifest.id, id);
+        assert_eq!(stored.content, files(body).content);
+    }
 }
 
 #[tokio::test]
@@ -551,7 +552,7 @@ async fn templates_are_versioned_independently() {
 
     assert_eq!(
         storage
-            .publish("invoice", &files(b"a"), serde_json::Value::Null)
+            .publish(&template("invoice"), &files(b"a"))
             .await
             .expect("invoice v1"),
         1
@@ -559,7 +560,7 @@ async fn templates_are_versioned_independently() {
 
     assert_eq!(
         storage
-            .publish("letter", &files(b"b"), serde_json::Value::Null)
+            .publish(&template("letter"), &files(b"b"))
             .await
             .expect("letter v1"),
         1
@@ -567,35 +568,36 @@ async fn templates_are_versioned_independently() {
 
     assert_eq!(
         storage
-            .publish("invoice", &files(b"c"), serde_json::Value::Null)
+            .publish(&template("invoice"), &files(b"c"))
             .await
             .expect("invoice v2"),
         2
     );
 }
 
+/// Two servers on one bucket: neither index knows what the other published.
 #[tokio::test]
-async fn publish_recovers_from_version_collision() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(Fault::ManifestAlreadyExistsOnce));
+async fn a_version_collision_never_overwrites_or_duplicates() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let invoice = template("invoice");
 
-    let storage = Storage::s3(objects);
-
-    let version = storage
-        .publish(
-            "invoice",
-            &files(b"ours"),
-            serde_json::json!({"publisher": "ours"}),
-        )
+    let winner = Storage::s3(Arc::clone(&objects));
+    winner
+        .publish(&invoice, &files(b"a"))
         .await
-        .expect("publish after collision");
+        .expect("publish");
 
-    // Attempt 1 writes v1 on behalf of the simulated competing publisher,
-    // returns AlreadyExists, reloads the index, and retries as v2.
-    assert_eq!(version, 2);
-    assert_eq!(storage.latest("invoice"), Some(2));
+    let same = Storage::s3(Arc::clone(&objects));
+    let other = Storage::s3(objects);
 
-    assert!(storage.manifest("invoice", 1).is_ok());
-    assert!(storage.manifest("invoice", 2).is_ok());
+    assert_eq!(same.publish(&invoice, &files(b"a")).await.expect("same"), 1);
+    assert_eq!(
+        other.publish(&invoice, &files(b"b")).await.expect("other"),
+        2
+    );
+
+    let (_, first) = other.get(&invoice, 1).await.expect("get");
+    assert_eq!(first.content, files(b"a").content);
 }
 
 #[tokio::test]
@@ -604,9 +606,7 @@ async fn publish_propagates_reload_error_after_collision() {
 
     let storage = Storage::s3(objects);
 
-    let result = storage
-        .publish("invoice", &files(b"x"), serde_json::Value::Null)
-        .await;
+    let result = storage.publish(&template("invoice"), &files(b"x")).await;
 
     assert!(matches!(result, Err(StorageError::Backend(_))));
 }
@@ -616,9 +616,7 @@ async fn publish_propagates_manifest_backend_error() {
     let objects: Arc<dyn ObjectStore> = Arc::new(FaultStore::new(Fault::ManifestPut));
     let storage = Storage::s3(objects);
 
-    let result = storage
-        .publish("invoice", &files(b"x"), serde_json::Value::Null)
-        .await;
+    let result = storage.publish(&template("invoice"), &files(b"x")).await;
 
     assert!(matches!(result, Err(StorageError::Backend(_))));
 }
@@ -629,9 +627,7 @@ async fn publish_propagates_template_file_backend_error() {
 
     let storage = Storage::s3(objects);
 
-    let result = storage
-        .publish("invoice", &files(b"x"), serde_json::Value::Null)
-        .await;
+    let result = storage.publish(&template("invoice"), &files(b"x")).await;
 
     assert!(matches!(result, Err(StorageError::Backend(_))));
 }
@@ -641,13 +637,11 @@ async fn publish_reports_contention_after_max_attempts() {
     let objects = Arc::new(FaultStore::new(Fault::ManifestAlreadyExistsAlways));
     let storage = Storage::s3(objects.clone());
 
-    let result = storage
-        .publish("invoice", &files(b"x"), serde_json::Value::Null)
-        .await;
+    let result = storage.publish(&template("invoice"), &files(b"x")).await;
 
     assert!(matches!(
         result,
-        Err(StorageError::Contention(ref id)) if id == "invoice"
+        Err(StorageError::Contention(ref id)) if *id == template("invoice")
     ));
 
     assert_eq!(
@@ -680,7 +674,7 @@ async fn load_skips_non_manifest_objects() {
 #[tokio::test]
 async fn load_rejects_corrupt_manifest() {
     let storage = Storage::memory();
-    let location = manifest_path("invoice", 1);
+    let location = manifest_path(&template("invoice"), 1);
 
     storage
         .objects
@@ -703,17 +697,17 @@ async fn load_rebuilds_index() {
     let writer = Storage::s3(Arc::clone(&objects));
 
     writer
-        .publish("invoice", &files(b"one"), serde_json::json!({"v": 1}))
+        .publish(&template("invoice"), &files(b"one"))
         .await
         .expect("publish v1");
 
     writer
-        .publish("invoice", &files(b"two"), serde_json::json!({"v": 2}))
+        .publish(&template("invoice"), &files(b"two"))
         .await
         .expect("publish v2");
 
     writer
-        .publish("letter", &files(b"three"), serde_json::json!({"v": 1}))
+        .publish(&template("letter"), &files(b"three"))
         .await
         .expect("publish letter");
 
@@ -722,8 +716,25 @@ async fn load_rebuilds_index() {
     assert!(reader.list().is_empty());
 
     assert_eq!(reader.load().await.expect("load"), 3);
-    assert_eq!(reader.latest("invoice"), Some(2));
-    assert_eq!(reader.latest("letter"), Some(1));
+    assert_eq!(reader.latest(&template("invoice")), Some(2));
+    assert_eq!(reader.latest(&template("letter")), Some(1));
+}
+
+#[tokio::test]
+async fn load_keeps_a_version_published_after_the_listing() {
+    let storage = Storage::memory();
+    let invoice = template("invoice");
+
+    // In the index but not in the store, like a version whose manifest landed
+    // just after the listing.
+    storage.index.write().expect("index lock").insert(
+        (invoice.clone(), 1),
+        Manifest::new(&invoice, 1, &files(b"a")),
+    );
+
+    storage.load().await.expect("load");
+
+    assert_eq!(storage.latest(&invoice), Some(1));
 }
 
 #[tokio::test]
@@ -741,12 +752,12 @@ async fn load_propagates_manifest_read_error() {
     let fault = FaultStore::new(Fault::Get);
 
     let files = files(b"x");
-    let manifest = Manifest::new("invoice", 1, &files, serde_json::Value::Null);
+    let manifest = Manifest::new(&template("invoice"), 1, &files);
 
     fault
         .inner
         .put(
-            &manifest_path("invoice", 1),
+            &manifest_path(&template("invoice"), 1),
             PutPayload::from(serde_json::to_vec(&manifest).expect("encode manifest")),
         )
         .await
@@ -764,12 +775,12 @@ async fn load_propagates_manifest_body_error() {
     let fault = FaultStore::new(Fault::Body);
 
     let files = files(b"x");
-    let manifest = Manifest::new("invoice", 1, &files, serde_json::Value::Null);
+    let manifest = Manifest::new(&template("invoice"), 1, &files);
 
     fault
         .inner
         .put(
-            &manifest_path("invoice", 1),
+            &manifest_path(&template("invoice"), 1),
             PutPayload::from(serde_json::to_vec(&manifest).expect("encode manifest")),
         )
         .await
@@ -790,11 +801,11 @@ async fn load_propagates_manifest_body_error() {
 fn manifest_rejects_unknown_version() {
     let storage = Storage::memory();
 
-    let result = storage.manifest("invoice", 42);
+    let result = storage.manifest(&template("invoice"), 42);
 
     assert!(matches!(
         result,
-        Err(StorageError::NotFound(ref id, 42)) if id == "invoice"
+        Err(StorageError::NotFound(ref id, 42)) if *id == template("invoice")
     ));
 }
 
@@ -802,11 +813,11 @@ fn manifest_rejects_unknown_version() {
 async fn get_rejects_unknown_version() {
     let storage = Storage::memory();
 
-    let result = storage.get("invoice", 42).await;
+    let result = storage.get(&template("invoice"), 42).await;
 
     assert!(matches!(
         result,
-        Err(StorageError::NotFound(ref id, 42)) if id == "invoice"
+        Err(StorageError::NotFound(ref id, 42)) if *id == template("invoice")
     ));
 }
 
@@ -816,13 +827,13 @@ async fn get_fetches_published_files() {
     let expected = multi_files();
 
     storage
-        .publish("invoice", &expected, serde_json::json!({"language": "de"}))
+        .publish(&template("invoice"), &expected)
         .await
         .expect("publish");
 
-    let (manifest, actual) = storage.get("invoice", 1).await.expect("get");
+    let (manifest, actual) = storage.get(&template("invoice"), 1).await.expect("get");
 
-    assert_eq!(manifest.template_id, "invoice");
+    assert_eq!(manifest.id, template("invoice"));
     assert_eq!(manifest.version, 1);
     assert_eq!(actual.entrypoint, expected.entrypoint);
     assert_eq!(actual.content, expected.content);
@@ -834,19 +845,19 @@ async fn get_uses_cache_after_first_fetch() {
     let expected = multi_files();
 
     storage
-        .publish("invoice", &expected, serde_json::Value::Null)
+        .publish(&template("invoice"), &expected)
         .await
         .expect("publish");
 
-    let (_, first) = storage.get("invoice", 1).await.expect("first get");
+    let (_, first) = storage
+        .get(&template("invoice"), 1)
+        .await
+        .expect("first get");
 
-    let manifest = storage.manifest("invoice", 1).expect("manifest");
+    let manifest = storage.manifest(&template("invoice"), 1).expect("manifest");
 
     for path in manifest.files.keys() {
-        let location = ObjectPath::from(format!(
-            "templates/{}/files/{}/{path}",
-            manifest.template_id, manifest.content_hash
-        ));
+        let location = file_path(&manifest.id, &manifest.content_hash, path);
 
         storage
             .objects
@@ -857,7 +868,10 @@ async fn get_uses_cache_after_first_fetch() {
 
     // The backing objects are gone. Success therefore proves this came from
     // the LRU cache rather than fetch_files().
-    let (_, second) = storage.get("invoice", 1).await.expect("cached get");
+    let (_, second) = storage
+        .get(&template("invoice"), 1)
+        .await
+        .expect("cached get");
 
     assert_eq!(first.content, second.content);
     assert!(Arc::ptr_eq(&first, &second));
@@ -869,16 +883,13 @@ async fn get_detects_tampered_file() {
     let files = files(b"original");
 
     storage
-        .publish("invoice", &files, serde_json::Value::Null)
+        .publish(&template("invoice"), &files)
         .await
         .expect("publish");
 
-    let manifest = storage.manifest("invoice", 1).expect("manifest");
+    let manifest = storage.manifest(&template("invoice"), 1).expect("manifest");
 
-    let location = ObjectPath::from(format!(
-        "templates/{}/files/{}/main.typ",
-        manifest.template_id, manifest.content_hash
-    ));
+    let location = file_path(&manifest.id, &manifest.content_hash, "main.typ");
 
     storage
         .objects
@@ -886,7 +897,7 @@ async fn get_detects_tampered_file() {
         .await
         .expect("tamper stored file");
 
-    let result = storage.get("invoice", 1).await;
+    let result = storage.get(&template("invoice"), 1).await;
 
     assert!(matches!(
         result,
@@ -913,12 +924,12 @@ async fn get_propagates_backend_read_error() {
             .expect("seed template file");
     }
 
-    let manifest = Manifest::new("invoice", 1, &expected, serde_json::Value::Null);
+    let manifest = Manifest::new(&template("invoice"), 1, &expected);
 
     fault
         .inner
         .put(
-            &manifest_path("invoice", 1),
+            &manifest_path(&template("invoice"), 1),
             PutPayload::from(serde_json::to_vec(&manifest).expect("encode manifest")),
         )
         .await
@@ -932,9 +943,9 @@ async fn get_propagates_backend_read_error() {
         .index
         .write()
         .expect("index lock")
-        .insert(("invoice".to_owned(), 1), manifest);
+        .insert((template("invoice"), 1), manifest);
 
-    let result = storage.get("invoice", 1).await;
+    let result = storage.get(&template("invoice"), 1).await;
 
     assert!(matches!(result, Err(StorageError::Backend(_))));
 }
@@ -955,7 +966,7 @@ async fn get_propagates_template_body_error() {
             .expect("seed template file");
     }
 
-    let manifest = Manifest::new("invoice", 1, &expected, serde_json::Value::Null);
+    let manifest = Manifest::new(&template("invoice"), 1, &expected);
 
     let storage = Storage::s3(Arc::new(fault));
 
@@ -963,9 +974,9 @@ async fn get_propagates_template_body_error() {
         .index
         .write()
         .expect("index lock")
-        .insert(("invoice".to_owned(), 1), manifest);
+        .insert((template("invoice"), 1), manifest);
 
-    let result = storage.get("invoice", 1).await;
+    let result = storage.get(&template("invoice"), 1).await;
 
     assert!(matches!(result, Err(StorageError::Backend(_))));
 }
@@ -979,17 +990,17 @@ async fn list_groups_versions_by_template() {
     let storage = Storage::memory();
 
     storage
-        .publish("invoice", &files(b"a"), serde_json::Value::Null)
+        .publish(&template("invoice"), &files(b"a"))
         .await
         .expect("invoice v1");
 
     storage
-        .publish("invoice", &files(b"b"), serde_json::Value::Null)
+        .publish(&template("invoice"), &files(b"b"))
         .await
         .expect("invoice v2");
 
     storage
-        .publish("letter", &files(b"c"), serde_json::Value::Null)
+        .publish(&template("letter"), &files(b"c"))
         .await
         .expect("letter v1");
 
@@ -998,7 +1009,7 @@ async fn list_groups_versions_by_template() {
     assert_eq!(listed.len(), 2);
 
     assert_eq!(
-        listed["invoice"]
+        listed[&template("invoice")]
             .iter()
             .map(|version| version.version)
             .collect::<Vec<_>>(),
@@ -1006,7 +1017,7 @@ async fn list_groups_versions_by_template() {
     );
 
     assert_eq!(
-        listed["letter"]
+        listed[&template("letter")]
             .iter()
             .map(|version| version.version)
             .collect::<Vec<_>>(),
@@ -1014,11 +1025,11 @@ async fn list_groups_versions_by_template() {
     );
 
     assert_eq!(
-        listed["invoice"][0].content_hash,
+        listed[&template("invoice")][0].content_hash,
         files(b"a").hash().to_string()
     );
 
-    assert_ne!(listed["invoice"][0].created_at, "");
+    assert_ne!(listed[&template("invoice")][0].created_at, "");
 }
 
 // -----------------------------------------------------------------------------
@@ -1069,7 +1080,7 @@ async fn artifact_propagates_backend_error() {
 #[test]
 fn manifest_path_has_expected_layout() {
     assert_eq!(
-        manifest_path("invoice", 42).to_string(),
+        manifest_path(&template("invoice"), 42).to_string(),
         "templates/invoice/42/manifest.json"
     );
 }

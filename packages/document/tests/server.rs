@@ -253,10 +253,8 @@ impl Service {
     fn base(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
-}
 
-impl Drop for Service {
-    fn drop(&mut self) {
+    fn stop(&mut self) {
         #[cfg(unix)]
         {
             use nix::{
@@ -276,6 +274,25 @@ impl Drop for Service {
         }
 
         let _ = self.child.wait();
+    }
+
+    /// Starts again on the same port and data directory, without extra
+    /// environment variables.
+    fn restart(&mut self) {
+        self.stop();
+
+        self.child = server_command(self.port)
+            .env("DOCUMENT_DATA_DIR", self.data.path())
+            .spawn()
+            .expect("failed to restart the service");
+
+        self.wait_until_ready();
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -351,6 +368,41 @@ fn publish_invoice(service: &Service, template_id: &str) -> PathBuf {
     directory
 }
 
+/// Runs a `document brand` command against the service.
+fn brand(service: &Service, args: &[&str]) -> Output {
+    run(Command::new(EXE)
+        .env_remove("DOCUMENT_TOKEN")
+        .arg("brand")
+        .args(args)
+        .args(["--server", &service.base()]))
+}
+
+/// Publishes the sample brand through the CLI and returns its directory.
+fn publish_sample_brand(service: &Service, brand_id: &str) -> TempDir {
+    let directory = tempfile::tempdir().expect("failed to create brand directory");
+
+    assert_success(&run(Command::new(EXE)
+        .args(["brand", "init"])
+        .arg(directory.path())));
+    assert_success(&brand(
+        service,
+        &["publish", brand_id, path_str(directory.path())],
+    ));
+
+    directory
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().expect("temporary path is not valid utf-8")
+}
+
+fn get_json(service: &Service, path: &str) -> serde_json::Value {
+    reqwest::blocking::get(format!("{}{path}", service.base()))
+        .expect("the request failed")
+        .json()
+        .expect("the response is not JSON")
+}
+
 /// Multipart straight to the server, bypassing the CLI.
 ///
 /// The CLI validates locally before it sends, so the server's own rejection
@@ -376,6 +428,12 @@ fn binary_file_part(name: &str, content: Vec<u8>) -> reqwest::blocking::multipar
 }
 
 const TRIVIAL: &str = "= Fine";
+
+/// What `document brand init` writes as `issuer.json`.
+const SAMPLE_ISSUER: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/templates/invoice/fixture.json"
+));
 
 // -----------------------------------------------------------------------------
 // Lifecycle and probes
@@ -422,6 +480,13 @@ fn a_token_closes_the_api_but_not_the_probes() {
         .expect("the request failed");
 
     assert_eq!(unauthorized.status(), 401);
+
+    let brands = client
+        .get(format!("{}/brands", service.base()))
+        .send()
+        .expect("the request failed");
+
+    assert_eq!(brands.status(), 401);
 
     let wrong = client
         .get(format!("{}/templates", service.base()))
@@ -517,6 +582,164 @@ fn malformed_request_json_is_rejected_at_publish() {
     );
 }
 
+/// Written by version 0.1.1, which stored the example request in the manifest.
+#[test]
+fn a_template_stored_with_a_fixture_still_renders() {
+    const HASH: &str = "8cd7fa148d4920687e5382801eb68c419e75562b0a26620a36e4a4de8b83c9e0";
+    const SOURCE: &str = "#json(\"/__data/request.json\").data.title\n";
+    const MANIFEST: &str = r#"{"template_id":"legacy","version":1,"entrypoint":"main.typ","content_hash":"8cd7fa148d4920687e5382801eb68c419e75562b0a26620a36e4a4de8b83c9e0","files":{"main.typ":"2f0980214193958ee2dec69b4efcad3d74f90347fd2cf7eae4fe12244579293f"},"fixture":{"data":{"title":"Old"}},"renderer":"document 0.1.1","created_at":"2026-12-25T15:25:45.619566195Z"}"#;
+
+    let mut service = Service::start();
+    let root = service.data.path().join("templates/legacy");
+    let files = root.join("files").join(HASH);
+
+    fs::create_dir_all(root.join("1")).expect("failed to create version directory");
+    fs::create_dir_all(&files).expect("failed to create file directory");
+    fs::write(root.join("1/manifest.json"), MANIFEST).expect("failed to write manifest");
+    fs::write(files.join("main.typ"), SOURCE).expect("failed to write source");
+
+    service.restart();
+
+    // The same content has to resolve to the stored version, which needs the
+    // hash computed today to equal the stored one.
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("fixture", r#"{"data":{"title":"Old"}}"#)
+        .part("file", file_part("main.typ", SOURCE));
+    let published: serde_json::Value = post_multipart(&service, "/templates/legacy", form)
+        .json()
+        .expect("the response is not JSON");
+
+    assert_eq!(published["content_hash"], HASH);
+    assert_eq!(published["version"], 1);
+
+    let response = reqwest::blocking::Client::new()
+        .post(format!("{}/templates/legacy/1/render", service.base()))
+        .json(&serde_json::json!({ "data": { "title": "New" } }))
+        .send()
+        .expect("the request failed");
+
+    assert_eq!(response.status(), 200);
+}
+
+// -----------------------------------------------------------------------------
+// Brands
+// -----------------------------------------------------------------------------
+
+#[test]
+fn brands_are_listed_with_the_hash_the_cli_prints() {
+    let service = Service::start();
+    let directory = publish_sample_brand(&service, "acme");
+    let _other = publish_sample_brand(&service, "other");
+
+    let hash = run(Command::new(EXE)
+        .args(["brand", "hash"])
+        .arg(directory.path()));
+    assert_success(&hash);
+    let hash = String::from_utf8_lossy(&hash.stdout);
+
+    let output = brand(&service, &["list"]);
+    assert_success(&output);
+    let listed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("brand list is not valid JSON");
+
+    assert_eq!(listed.as_array().map(Vec::len), Some(2));
+
+    for (index, id) in ["acme", "other"].into_iter().enumerate() {
+        assert_eq!(listed[index]["brand_id"], id);
+        assert_eq!(listed[index]["versions"][0]["version"], 1);
+        assert_eq!(listed[index]["versions"][0]["content_hash"], hash.trim());
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+#[test]
+fn a_brand_survives_a_restart() {
+    let mut service = Service::start();
+    let _directory = publish_sample_brand(&service, "acme");
+
+    service.restart();
+
+    let output = brand(&service, &["get", "acme", "1"]);
+    assert_success(&output);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("brand manifest is not valid JSON");
+
+    assert_eq!(manifest["brand_id"], "acme");
+    assert_eq!(manifest["version"], 1);
+    assert!(manifest.get("entrypoint").is_none());
+}
+
+#[test]
+fn an_unknown_brand_version_is_not_found() {
+    let service = Service::start();
+
+    let response = reqwest::blocking::get(format!("{}/brands/acme/1", service.base()))
+        .expect("the request failed");
+
+    assert_eq!(response.status(), 404);
+    assert!(
+        response
+            .text()
+            .expect("no body")
+            .contains("brand `acme` version 1 not found")
+    );
+}
+
+#[test]
+fn an_invalid_brand_is_rejected() {
+    let service = Service::start();
+
+    for (parts, problem) in [
+        (
+            vec![("issuer.json", SAMPLE_ISSUER)],
+            "`logo.svg`: file is missing",
+        ),
+        (
+            vec![("issuer.json", "{}"), ("logo.svg", "<svg/>")],
+            "`issuer.json`: ",
+        ),
+        (
+            vec![
+                ("issuer.json", SAMPLE_ISSUER),
+                ("logo.svg", "<svg/>"),
+                ("font.ttf", ""),
+            ],
+            "`font.ttf`: a brand contains only the files",
+        ),
+    ] {
+        let mut form = reqwest::blocking::multipart::Form::new();
+
+        for (name, content) in parts {
+            form = form.part("file", file_part(name, content));
+        }
+
+        let response = post_multipart(&service, "/brands/acme", form);
+        assert_eq!(response.status(), 422);
+
+        let body: serde_json::Value = response.json().expect("the response is not JSON");
+        assert_eq!(body["accepted"], false);
+
+        let error = body["errors"][0].as_str().expect("no error message");
+        assert!(error.contains(problem), "unexpected error: {error}");
+    }
+
+    assert_eq!(get_json(&service, "/brands"), serde_json::json!([]));
+}
+
+/// Decoding an uploaded image is work a caller could make expensive, so only
+/// the CLI does it.
+#[test]
+fn a_logo_is_stored_without_decoding_it() {
+    let service = Service::start();
+
+    let form = reqwest::blocking::multipart::Form::new()
+        .part("file", file_part("issuer.json", SAMPLE_ISSUER))
+        .part("file", file_part("logo.svg", "not an image"));
+
+    assert_eq!(post_multipart(&service, "/brands/acme", form).status(), 201);
+}
+
 // -----------------------------------------------------------------------------
 // Listing and manifests
 // -----------------------------------------------------------------------------
@@ -553,7 +776,11 @@ fn a_published_version_can_be_read_back() {
 
     let body = response.text().expect("manifest has no body");
 
-    serde_json::from_str::<serde_json::Value>(&body).expect("manifest is not valid JSON");
+    let manifest =
+        serde_json::from_str::<serde_json::Value>(&body).expect("manifest is not valid JSON");
+
+    assert_eq!(manifest["template_id"], "example");
+    assert!(manifest.get("fixture").is_none());
 }
 
 #[test]
@@ -1210,14 +1437,16 @@ fn a_request_without_a_valid_multipart_boundary_is_rejected() {
 fn malformed_multipart_is_rejected_at_publish() {
     let service = Service::start();
 
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{}/templates/broken-multipart", service.base()))
-        .header(reqwest::header::CONTENT_TYPE, "multipart/form-data")
-        .body("not multipart")
-        .send()
-        .expect("the request failed");
+    for path in ["/templates/broken-multipart", "/brands/broken-multipart"] {
+        let response = reqwest::blocking::Client::new()
+            .post(format!("{}{path}", service.base()))
+            .header(reqwest::header::CONTENT_TYPE, "multipart/form-data")
+            .body("not multipart")
+            .send()
+            .expect("the request failed");
 
-    assert_eq!(response.status(), 400);
+        assert_eq!(response.status(), 400);
+    }
 }
 
 #[test]

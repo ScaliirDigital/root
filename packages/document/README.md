@@ -181,9 +181,46 @@ are ignored. A missing file, an invalid issuer, a logo that is not an SVG image 
 an additional entry is an error. If the template already contains `brand/`,
 `--brand` accepts only that directory.
 
-`--brand` is local: `template publish` and the server do not take it. A published
-template has to contain the `brand/` it reads, and invoices still take the issuer
-from `fixture.json`.
+The server stores brands next to templates, each with its own ID and immutable
+versions:
+
+```console
+document brand check ./documents/brand
+document brand hash ./documents/brand
+document brand publish acme ./documents/brand
+document brand list
+document brand get acme 1
+```
+
+```
+PUBLISHED  acme v1 (<first 12 characters of the hash>)
+```
+
+`check`, `hash` and `publish` run the complete check first, so an invalid brand
+has no hash and is never uploaded. A brand and a template may share an ID.
+
+| Endpoint | Answer |
+|---|---|
+| `POST /brands/{id}` | 201 with `brand_id`, `version` and `content_hash`; 422 with `accepted: false` and the reason for an invalid brand |
+| `GET /brands` | every brand with its versions |
+| `GET /brands/{id}/{version}` | the manifest of one version, or 404 |
+
+The upload is multipart with one `file` part each for `issuer.json` and
+`logo.svg`:
+
+```console
+curl -X POST localhost:8080/brands/acme \
+  -F 'file=@documents/brand/issuer.json' \
+  -F 'file=@documents/brand/logo.svg'
+```
+
+The server checks that exactly these two files are present and that the issuer is
+valid. It compiles nothing and does not decode the logo; only the CLI checks that
+it is an SVG image. Publishing known content returns its existing version.
+
+A render cannot select a published brand yet. A published template still has to
+contain the `brand/` it reads, `template publish` does not take `--brand`, and
+invoices still take the issuer from `fixture.json`.
 
 ## Invoices
 
@@ -238,6 +275,11 @@ One binary, whether you are editing a template or running the service.
 | `document template list` | what is published |
 | `document template get <id> <version>` | the manifest of one version |
 | `document brand init <dir>` | write an example issuer and logo |
+| `document brand check <dir>` | check the issuer and logo, exit 0 or 1 |
+| `document brand hash <dir>` | the brand's content address |
+| `document brand publish <id> <dir>` | upload it as a new version |
+| `document brand list` | what is published |
+| `document brand get <id> <version>` | the manifest of one version |
 | `document compile <entrypoint> [--brand <dir>]` | render locally, no server |
 | `document serve` | the HTTP service |
 
@@ -265,7 +307,7 @@ DOCUMENT_S3_ACCESS_KEY_ID=
 DOCUMENT_S3_SECRET_ACCESS_KEY=
 ```
 
-Storage holds published templates and archived renders. A bucket wins when
+Storage holds published templates, brands, and archived renders. A bucket wins when
 configured, then a data directory, otherwise memory — and memory means nothing
 survives a restart, which the server says out loud on startup. A bucket that
 *is* configured but unreachable is a hard failure at startup rather than a
@@ -292,8 +334,8 @@ cannot take the service with it. A memory limit is **not** enforced in-process
 — `setrlimit` needs `unsafe`, which this crate forbids. Set it in your
 deployment.
 
-`fixture.json` is published with the bundle and recorded in the manifest, and a
-published version is never deleted. Put your own issuer details there, not a
+`fixture.json` is published with the bundle, and a published version is never
+deleted. Put your own issuer details there, not a
 real customer record.
 
 ## Performance
@@ -324,6 +366,7 @@ across any run.
 - PDF/A-3b, with fonts embedded and the timestamp fixed
 - Factur-X generated from the invoice data — MINIMUM, BASIC and EN 16931, each validated against Mustangproject
 - Versioned, immutable templates on disk or S3, addressed by content hash
+- Published brands, versioned and stored the same way
 - Compiles in pooled worker processes, with wall-clock and size limits
 - One binary for both: CLI and HTTP service
 

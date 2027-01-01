@@ -1270,6 +1270,40 @@ fn brand_init_refuses_to_replace_either_file() {
 }
 
 #[test]
+fn brand_check_passes_for_a_valid_brand() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    let hash = run(document().args(["brand", "hash"]).arg(&brand));
+    assert_success(&hash);
+
+    let output = run(document().args(["brand", "check"]).arg(&brand));
+    assert_success(&output);
+    assert!(stdout(&output).contains(&format!(
+        "{} {} (2 files)",
+        brand.display(),
+        &stdout(&hash)[..12]
+    )));
+}
+
+/// No server is running, so the message proves that `publish` checks the brand
+/// before it uploads.
+#[test]
+fn an_invalid_brand_fails_every_command_that_reads_it() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    fs::write(brand.join("logo.svg"), "<html></html>").expect("failed to write logo");
+
+    for command in [&["check"][..], &["hash"], &["publish", "acme"]] {
+        let output = run(document().arg("brand").args(command).arg(&brand));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains("logo.svg`: not an SVG image"));
+    }
+}
+
+#[test]
 fn compile_renders_two_brands_with_one_template() {
     let temp = temp();
     let template = branded_template(temp.path());
