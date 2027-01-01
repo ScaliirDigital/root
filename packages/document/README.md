@@ -253,22 +253,9 @@ Business and payment details are not in the request. The page and the XML both
 read them from the identity of the selected brand, so they cannot name different
 businesses. An invoice for a template without a [brand](#brands) answers 422.
 
-Your own invoice template attaches the XML under the name the request supplies:
-
-```typst
-#if request.at("has_xml", default: false) {
-  pdf.attach(
-    request.attachment,
-    read("__data/factur-x.xml", encoding: none),
-    relationship: "alternative",
-    mime-type: "text/xml",
-    description: "Factur-X invoice data",
-  )
-}
-```
-
-Typst puts directories into the name of an attachment. With a literal
-`"factur-x.xml"` the render succeeds, but a Factur-X reader does not find the XML.
+A template contains no code for the XML: `document` attaches it to every invoice
+as `factur-x.xml`. A template that attaches a file with this name itself is
+refused with 422 when it is rendered as an invoice. Its other attachments are kept.
 
 `template check` and `document compile` check only the page. The invoice data and
 the XML are first checked at publish, if the example request has the `document`
