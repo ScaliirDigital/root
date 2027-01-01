@@ -1339,6 +1339,59 @@ fn init_adapts_the_invoice_template_to_the_place_of_the_brand() {
 }
 
 #[test]
+fn init_names_the_brand_only_in_the_entrypoint_and_the_settings() {
+    for (template, brand_path) in [
+        ("documents/invoice", "../brand"),
+        ("documents/sales/invoice", "../../brand"),
+    ] {
+        let temp = temp();
+        let directory = temp.path().join(template);
+        let brand = init_brand(temp.path(), "documents/brand");
+
+        assert_success(&run(&mut init_invoice(&directory, &brand)));
+        assert_success(&run(document().args(["template", "check"]).arg(&directory)));
+
+        let files = read_files(&directory);
+
+        assert_eq!(
+            files.keys().map(|path| path_str(path)).collect::<Vec<_>>(),
+            [
+                "__data/request.json",
+                "de.json",
+                "en.json",
+                "format.typ",
+                "layout.typ",
+                "main.typ",
+                "template.json",
+            ]
+        );
+
+        let naming_the_brand: Vec<_> = files
+            .iter()
+            .filter(|(_, content)| String::from_utf8_lossy(content).contains(brand_path))
+            .map(|(path, _)| path_str(path))
+            .collect();
+
+        assert_eq!(naming_the_brand, ["main.typ", "template.json"]);
+    }
+}
+
+/// Only the entrypoint reads the inputs. `set image(height: ...)` is allowed,
+/// because it reads nothing.
+#[test]
+fn the_invoice_layout_and_formatters_read_no_files() {
+    let files = repository_invoice();
+
+    for name in ["format.typ", "layout.typ"] {
+        let source = std::str::from_utf8(&files[Path::new(name)]).expect("not utf-8");
+
+        for access in ["../", "image(\"", "json(", "read(", "#import", "#include"] {
+            assert!(!source.contains(access), "{name} contains `{access}`");
+        }
+    }
+}
+
+#[test]
 fn init_writes_the_same_brand_path_from_every_directory() {
     let temp = temp();
     let sales = temp.path().join("documents/sales");
@@ -1485,7 +1538,7 @@ fn init_defaults_to_the_minimal_template() {
     let directory = init_template(temp.path(), "default");
 
     assert!(directory.join("main.typ").is_file());
-    assert!(!directory.join("brand.typ").exists());
+    assert!(!directory.join("layout.typ").exists());
 }
 
 #[test]

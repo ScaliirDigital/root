@@ -686,8 +686,8 @@ mod tests {
         let files = files(
             "main.typ",
             &[
-                ("main.typ", r#"#str(read("brand.typ")).len()"#),
-                ("brand.typ", "#let accent = red"),
+                ("main.typ", r#"#str(read("layout.typ")).len()"#),
+                ("layout.typ", "#let accent = red"),
             ],
         );
 

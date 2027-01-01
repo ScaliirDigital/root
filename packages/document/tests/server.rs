@@ -907,9 +907,10 @@ fn templates_at_two_depths_share_one_published_brand() {
         assert_eq!(
             files.keys().collect::<Vec<_>>(),
             [
-                "brand.typ",
                 "de.json",
                 "en.json",
+                "format.typ",
+                "layout.typ",
                 "main.typ",
                 "template.json"
             ]

@@ -49,7 +49,7 @@ use crate::{
 //     -F 'file=@assets/templates/minimal/main.typ'
 //
 // Fixed names carry the metadata, `file` repeats for content. The virtual path
-// comes from each part's filename, so `#import "brand.typ"` still resolves and
+// comes from each part's filename, so `#import "layout.typ"` still resolves and
 // subdirectories survive. `entrypoint` may be given as a field; it defaults to
 // `main.typ`.
 // ---------------------------------------------------------------------------

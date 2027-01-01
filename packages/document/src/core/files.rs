@@ -351,8 +351,8 @@ mod tests {
     #[test]
     fn identical_content_hashes_identically() {
         assert_eq!(
-            files("main.typ", &["main.typ", "brand.typ"]).hash(),
-            files("main.typ", &["main.typ", "brand.typ"]).hash()
+            files("main.typ", &["main.typ", "layout.typ"]).hash(),
+            files("main.typ", &["main.typ", "layout.typ"]).hash()
         );
     }
 
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn rejects_a_missing_entrypoint() {
-        let error = files("main.typ", &["brand.typ"])
+        let error = files("main.typ", &["layout.typ"])
             .validate()
             .expect_err("entrypoint is not in the set");
 

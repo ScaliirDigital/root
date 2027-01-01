@@ -592,9 +592,10 @@ const MINIMAL: &[StarterFile] = starter!("minimal", "__data/request.json", "main
 const INVOICE: &[StarterFile] = starter!(
     "invoice",
     "__data/request.json",
-    "brand.typ",
     "de.json",
     "en.json",
+    "format.typ",
+    "layout.typ",
     "main.typ",
 );
 
