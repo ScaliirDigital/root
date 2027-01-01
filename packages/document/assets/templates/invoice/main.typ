@@ -78,6 +78,15 @@
 // UNTDID 5305 `AE`: the customer owes the VAT, so the invoice charges none.
 #let reverse_charge = data.totals.breakdown.any(entry => entry.category == "AE")
 
+// The XML states these reasons too. Reverse charge has its own note.
+#let exemption_reasons = {
+  data.totals.breakdown
+    .filter(entry => entry.category != "AE")
+    .map(entry => entry.at("exemption_reason", default: none))
+    .filter(reason => reason not in (none, ""))
+    .dedup()
+}
+
 // ---------------------------------------------------------------------------
 
 #show: setup.with(
@@ -169,6 +178,12 @@
     #linebreak()
     #strings.recipient_vat_id: #data.customer.vat_id
   ]
+]
+
+#if exemption_reasons.len() > 0 [
+  #v(14pt)
+
+  #text(size: 9pt, fill: colors.muted)[#exemption_reasons.join(linebreak())]
 ]
 
 #if "terms" in data [
