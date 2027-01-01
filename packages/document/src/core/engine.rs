@@ -20,6 +20,7 @@ use typst::{
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot},
     text::{Font, FontBook},
     utils::LazyHash,
+    visualize::SvgImage,
 };
 use typst_layout::PagedDocument;
 use typst_pdf::{PdfOptions, PdfStandard, PdfStandards, Timestamp};
@@ -435,6 +436,12 @@ fn file_id(path: &str) -> Result<FileId, CompileError> {
         .map_err(|error| CompileError::Files(format!("`{path}`: {error}")))?;
 
     Ok(RootedPath::new(VirtualRoot::Project, vpath).intern())
+}
+
+/// Asks the decoder that later renders the image, so the two agree on what an
+/// SVG image is.
+pub(super) fn is_svg(bytes: &[u8]) -> bool {
+    SvgImage::new(Bytes::new(bytes.to_vec())).is_ok()
 }
 
 /// Translates our narrow [`Pdf`] choice into what Typst expects.

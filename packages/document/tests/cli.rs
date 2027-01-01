@@ -1201,3 +1201,239 @@ fn init_rejects_an_unknown_template() {
 
     assert_failure(&output);
 }
+
+// -----------------------------------------------------------------------------
+// Brand
+// -----------------------------------------------------------------------------
+
+fn init_brand(parent: &Path, name: &str) -> PathBuf {
+    let directory = parent.join(name);
+
+    assert_success(&run(document().args(["brand", "init"]).arg(&directory)));
+
+    directory
+}
+
+/// Two levels below `parent`, so `/brand` cannot resolve by accident to a
+/// directory beside the entrypoint.
+fn branded_template(parent: &Path) -> PathBuf {
+    let directory = parent.join("customer/invoice");
+
+    fs::create_dir_all(directory.join("__data")).expect("failed to create template");
+    fs::write(directory.join("__data/request.json"), b"{}").expect("failed to write request");
+    fs::write(
+        directory.join("main.typ"),
+        "#json(\"/brand/issuer.json\").seller.name\n#image(\"/brand/logo.svg\")",
+    )
+    .expect("failed to write template");
+
+    directory
+}
+
+fn check_with_brand(template: &Path, brand: &Path) -> Output {
+    run(document()
+        .args(["template", "check"])
+        .arg(template)
+        .arg("--brand")
+        .arg(brand))
+}
+
+/// Breaks a fresh brand and returns what `template check` reports about it.
+fn brand_error(break_brand: impl FnOnce(&Path)) -> String {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+    break_brand(&brand);
+
+    let output = check_with_brand(&branded_template(temp.path()), &brand);
+
+    assert_failure(&output);
+    stderr(&output)
+}
+
+#[test]
+fn brand_init_refuses_to_replace_either_file() {
+    for (name, other) in [("issuer.json", "logo.svg"), ("logo.svg", "issuer.json")] {
+        let temp = temp();
+
+        fs::write(temp.path().join(name), "mine").expect("failed to write existing file");
+
+        let output = run(document().args(["brand", "init"]).arg(temp.path()));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains(&format!("{name} already exists")));
+        assert_eq!(
+            fs::read_to_string(temp.path().join(name)).expect("failed to read existing file"),
+            "mine"
+        );
+        assert!(!temp.path().join(other).exists());
+    }
+}
+
+#[test]
+fn compile_renders_two_brands_with_one_template() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+    let first = init_brand(temp.path(), "first");
+    let second = init_brand(temp.path(), "second");
+
+    let issuer = fs::read_to_string(second.join("issuer.json")).expect("failed to read issuer");
+    fs::write(
+        second.join("issuer.json"),
+        issuer.replace("Example Company Ltd", "Another Company Ltd"),
+    )
+    .expect("failed to write issuer");
+
+    for (brand, name) in [
+        (first, "Example Company Ltd"),
+        (second, "Another Company Ltd"),
+    ] {
+        let pdf = brand.with_extension("pdf");
+
+        assert_success(&run(document()
+            .arg("compile")
+            .arg(template.join("main.typ"))
+            .arg("--brand")
+            .arg(&brand)
+            .arg("--output")
+            .arg(&pdf)));
+
+        let text = lopdf::Document::load(&pdf)
+            .expect("failed to load pdf")
+            .extract_text(&[1])
+            .expect("failed to extract text");
+
+        assert!(text.contains(name), "expected `{name}`, page text:\n{text}");
+    }
+}
+
+#[test]
+fn check_accepts_a_brand_and_ignores_its_hidden_files() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    fs::write(brand.join(".DS_Store"), "ignored").expect("failed to write hidden file");
+
+    let output = check_with_brand(&branded_template(temp.path()), &brand);
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("PASSED"));
+}
+
+#[test]
+fn check_accepts_the_brand_inside_the_template() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+
+    init_brand(&template, "brand");
+
+    // Another spelling of the same directory.
+    let output = check_with_brand(&template, &template.join("brand/../brand"));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains("PASSED"));
+}
+
+#[test]
+fn compile_refuses_a_second_brand() {
+    let temp = temp();
+    let template = branded_template(temp.path());
+
+    init_brand(&template, "brand");
+    let other = init_brand(temp.path(), "other");
+
+    let output = run(document()
+        .arg("compile")
+        .arg(template.join("main.typ"))
+        .arg("--brand")
+        .arg(&other)
+        .arg("--output")
+        .arg(temp.path().join("out.pdf")));
+
+    assert_failure(&output);
+    assert!(stderr(&output).contains("other`: the template already contains `brand/`"));
+}
+
+#[test]
+fn a_missing_brand_directory_fails() {
+    let error =
+        brand_error(|brand| fs::remove_dir_all(brand).expect("failed to remove brand directory"));
+
+    assert!(error.contains("brand`: "));
+}
+
+#[test]
+fn a_missing_brand_file_fails() {
+    for name in ["issuer.json", "logo.svg"] {
+        let error = brand_error(|brand| {
+            fs::remove_file(brand.join(name)).expect("failed to remove brand file");
+        });
+
+        assert!(error.contains(&format!("{name}`: file is missing")));
+    }
+}
+
+#[test]
+fn a_malformed_issuer_fails() {
+    let error = brand_error(|brand| {
+        fs::write(brand.join("issuer.json"), "{ nope").expect("failed to write issuer");
+    });
+
+    assert!(error.contains("issuer.json`: key must be a string"));
+}
+
+#[test]
+fn an_invalid_issuer_fails() {
+    let error = brand_error(|brand| {
+        let path = brand.join("issuer.json");
+        let issuer = fs::read_to_string(&path).expect("failed to read issuer");
+
+        fs::write(path, issuer.replace("\"DE\"", "\"Germany\"")).expect("failed to write issuer");
+    });
+
+    assert!(error.contains("issuer.json`: `seller.address.country` is not"));
+}
+
+#[test]
+fn a_logo_that_is_not_an_svg_image_fails() {
+    let error = brand_error(|brand| {
+        fs::write(brand.join("logo.svg"), "<html></html>").expect("failed to write logo");
+    });
+
+    assert!(error.contains("logo.svg`: not an SVG image"));
+}
+
+/// An empty directory, because reading the files alone would miss it.
+#[test]
+fn an_additional_brand_entry_fails() {
+    let error = brand_error(|brand| {
+        fs::create_dir(brand.join("fonts")).expect("failed to create directory");
+    });
+
+    assert!(error.contains("fonts`: a brand contains only the files"));
+}
+
+#[test]
+fn a_brand_file_over_the_size_limit_fails() {
+    let error = brand_error(|brand| {
+        fs::write(brand.join("logo.svg"), vec![b' '; 8 * 1024 * 1024 + 1])
+            .expect("failed to write logo");
+    });
+
+    assert!(error.contains("logo.svg` exceeds the per-file limit"));
+}
+
+/// The link leads to a valid logo, so only the link can be the reason.
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_a_brand_fails() {
+    let outside = temp();
+    let logo = outside.path().join("valid.svg");
+
+    let error = brand_error(|brand| {
+        fs::rename(brand.join("logo.svg"), &logo).expect("failed to move logo");
+        std::os::unix::fs::symlink(&logo, brand.join("logo.svg")).expect("failed to link logo");
+    });
+
+    assert!(error.contains("illegal virtual path"));
+    assert!(error.contains("logo.svg"));
+}

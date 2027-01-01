@@ -136,6 +136,55 @@ two files; `--template invoice` is a complete Factur-X invoice:
 document template init ./invoice --template invoice
 ```
 
+## Brands
+
+A brand is the issuer's details and logo in a directory of their own, so several
+templates can share them:
+
+```text
+brand/
+  issuer.json           `seller` and `payment`, in the shape of `fixture.json`
+  logo.svg
+```
+
+```console
+document brand init ./documents/brand
+```
+
+That writes an example company and a sample logo, and never replaces an existing
+file. A template reads the brand from a fixed path, whatever the directory is
+called on disk:
+
+```typst
+#let issuer = json("/brand/issuer.json")
+
+#issuer.seller.name
+#image("/brand/logo.svg")
+```
+
+`--brand` says which directory that is:
+
+```console
+document template check ./documents/customer/invoice --brand ./documents/brand
+document compile ./documents/customer/invoice/main.typ --brand ./documents/brand
+```
+
+With the brand at `<documents>/brand`, the same template also compiles with plain
+Typst, or in an editor that uses `<documents>` as its root:
+
+```console
+typst compile --root ./documents ./documents/customer/invoice/main.typ
+```
+
+A brand contains these two files and nothing else, apart from hidden files, which
+are ignored. A missing file, an invalid issuer, a logo that is not an SVG image or
+an additional entry is an error. If the template already contains `brand/`,
+`--brand` accepts only that directory.
+
+`--brand` is local: `template publish` and the server do not take it. A published
+template has to contain the `brand/` it reads, and invoices still take the issuer
+from `fixture.json`.
+
 ## Invoices
 
 `document` generates the Factur-X XML itself. You send invoice data and name a
@@ -183,12 +232,13 @@ One binary, whether you are editing a template or running the service.
 | | |
 |---|---|
 | `document template init <dir> [--template minimal\|invoice]` | write a built-in template |
-| `document template check <dir>` | compile against the data, exit 0 or 1 |
+| `document template check <dir> [--brand <dir>]` | compile against the data, exit 0 or 1 |
 | `document template hash <dir>` | the bundle's content address |
 | `document template publish <id> <dir>` | upload it as a new version |
 | `document template list` | what is published |
 | `document template get <id> <version>` | the manifest of one version |
-| `document compile <entrypoint>` | render locally, no server |
+| `document brand init <dir>` | write an example issuer and logo |
+| `document compile <entrypoint> [--brand <dir>]` | render locally, no server |
 | `document serve` | the HTTP service |
 
 `hash` is what makes the claim at the top checkable. It prints the same address

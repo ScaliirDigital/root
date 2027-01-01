@@ -229,7 +229,7 @@ fn collect_entries(
     Ok(())
 }
 
-fn collect(
+pub(super) fn collect(
     root: &std::path::Path,
     directory: &std::path::Path,
     content: &mut BTreeMap<VirtualPath, Vec<u8>>,
@@ -260,6 +260,8 @@ pub enum FilesError {
     TooLarge(String),
     #[error("too many files, limit is {MAX_FILES}")]
     TooManyFiles,
+    #[error("`{path}`: {problem}")]
+    Brand { path: String, problem: String },
 }
 
 /// File contents travel as base64 over the wire.

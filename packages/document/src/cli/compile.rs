@@ -1,20 +1,24 @@
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use crate::{
     cli::styles,
     core::{CompileError, Files, Job, Limits, Pdf, REQUEST, RenderOptions, compile},
 };
 
-pub fn run(input: PathBuf, output: Option<PathBuf>) -> ExitCode {
+pub fn run(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> ExitCode {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
 
-    runtime.block_on(run_async(input, output))
+    runtime.block_on(run_async(input, output, brand))
 }
 
-async fn run_async(input: PathBuf, output: Option<PathBuf>) -> ExitCode {
+async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> ExitCode {
     // The bundle is the entrypoint's directory: the same set the server would
     // receive, so a local compile cannot succeed on files a publish would miss.
     let Some(root) = input.parent() else {
@@ -27,7 +31,7 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let files = match Files::read_dir(root, entrypoint) {
+    let mut files = match Files::read_dir(root, entrypoint) {
         Ok(files) => files,
         Err(error) => {
             eprintln!("error: {error}");
@@ -36,6 +40,13 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>) -> ExitCode {
     };
 
     if let Err(error) = files.validate() {
+        eprintln!("error: {error}");
+        return ExitCode::FAILURE;
+    }
+
+    if let Some(brand) = brand
+        && let Err(error) = files.add_brand(root, brand)
+    {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }

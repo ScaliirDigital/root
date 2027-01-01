@@ -89,6 +89,27 @@ pub struct Party {
     pub phone: Option<String>,
 }
 
+impl Party {
+    /// Checks the rules that hold for a seller and a buyer at every profile.
+    pub fn check(&self, side: &str, problems: &mut Vec<String>) {
+        if self.name.trim().is_empty() {
+            problems.push(format!("`{side}.name` is empty"));
+        }
+
+        let country = &self.address.country;
+
+        if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
+            problems.push(format!(
+                "`{side}.address.country` is not an ISO 3166-1 alpha-2 code: `{country}`"
+            ));
+        }
+
+        if self.address.city.trim().is_empty() {
+            problems.push(format!("`{side}.address.city` is empty"));
+        }
+    }
+}
+
 /// BG-5 / BG-8.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -287,23 +308,8 @@ impl Invoice {
     }
 
     fn check_parties(&self, issuer: &Issuer, profile: Profile, problems: &mut Vec<String>) {
-        for (side, party) in [("seller", &issuer.seller), ("buyer", &self.buyer)] {
-            if party.name.trim().is_empty() {
-                problems.push(format!("`{side}.name` is empty"));
-            }
-
-            let country = &party.address.country;
-
-            if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
-                problems.push(format!(
-                    "`{side}.address.country` is not an ISO 3166-1 alpha-2 code: `{country}`"
-                ));
-            }
-
-            if party.address.city.trim().is_empty() {
-                problems.push(format!("`{side}.address.city` is empty"));
-            }
-        }
+        issuer.seller.check("seller", problems);
+        self.buyer.check("buyer", problems);
 
         // A seller charging VAT has to be identifiable for it.
         if profile >= Profile::En16931

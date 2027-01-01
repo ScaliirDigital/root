@@ -29,6 +29,7 @@ Examples:
   document template check ./invoice
   document template check ./invoice --entrypoint src/main.typ
   document template check ./invoice --data examples/reverse-charge.json
+  document template check ./invoice --brand ./brand
 ")]
     Check {
         /// Root directory of the template bundle.
@@ -43,6 +44,10 @@ Examples:
         /// When omitted, `data.json` is used if it exists.
         #[arg(long)]
         data: Option<PathBuf>,
+
+        /// Brand directory the template reads as `/brand`.
+        #[arg(long, value_name = "DIRECTORY")]
+        brand: Option<PathBuf>,
     },
 
     /// Publish a local template directory as a new immutable version.
@@ -157,7 +162,8 @@ pub(crate) fn run(command: Command) -> ExitCode {
             directory,
             entrypoint,
             data,
-        } => check(&directory, &entrypoint, data.as_deref()),
+            brand,
+        } => check(&directory, &entrypoint, data.as_deref(), brand.as_deref()),
 
         Command::Publish {
             template_id,
@@ -198,7 +204,12 @@ pub(crate) fn run(command: Command) -> ExitCode {
 ///
 /// Exit code only: this is a CI gate, and the diagnostics go to stderr where a
 /// build log already looks for them.
-fn check(directory: &Path, entrypoint: &Path, fixture: Option<&Path>) -> ExitCode {
+fn check(
+    directory: &Path,
+    entrypoint: &Path,
+    fixture: Option<&Path>,
+    brand: Option<&Path>,
+) -> ExitCode {
     let Some(entrypoint) = entrypoint.to_str() else {
         return broken(
             directory,
@@ -207,12 +218,18 @@ fn check(directory: &Path, entrypoint: &Path, fixture: Option<&Path>) -> ExitCod
         );
     };
 
-    let files = match Files::read_dir(directory, entrypoint) {
+    let mut files = match Files::read_dir(directory, entrypoint) {
         Ok(files) => files,
         Err(error) => return broken(directory, &[error.to_string()], &[]),
     };
 
     if let Err(error) = files.validate() {
+        return broken(directory, &[error.to_string()], &[]);
+    }
+
+    if let Some(brand) = brand
+        && let Err(error) = files.add_brand(directory, brand)
+    {
         return broken(directory, &[error.to_string()], &[]);
     }
 
@@ -523,7 +540,7 @@ pub(crate) enum Starter {
     Invoice,
 }
 
-type StarterFile = (&'static str, &'static [u8]);
+pub(crate) type StarterFile = (&'static str, &'static [u8]);
 
 /// Bundles one built-in template. Paths are relative to the template
 /// directory and are written verbatim.
@@ -564,23 +581,14 @@ impl Starter {
     }
 }
 
-fn init(directory: &Path, template: Starter, compile: bool) -> ExitCode {
-    // Refuses to clobber an existing template, not to use an existing
-    // directory: `init .` in a prepared project directory is the common case,
-    // and overwriting someone's `main.typ` is the thing that actually hurts.
-    if directory.join("main.typ").exists() {
-        eprintln!("error: {} already holds a template", directory.display());
-        return ExitCode::FAILURE;
-    }
-
+/// Writes built-in files and lists them.
+pub(crate) fn write_files(directory: &Path, files: &[StarterFile]) -> ExitCode {
     // One call, not a check followed by a create: the gap between the two is a
     // race, and this reports the same cases the check would have.
     if let Err(error) = std::fs::create_dir_all(directory) {
         eprintln!("error: {}: {error}", directory.display());
         return ExitCode::FAILURE;
     }
-
-    let files = template.files();
 
     for (name, content) in files {
         let path = directory.join(name);
@@ -603,6 +611,22 @@ fn init(directory: &Path, template: Starter, compile: bool) -> ExitCode {
         println!("         {}/{name}", directory.display());
     }
 
+    ExitCode::SUCCESS
+}
+
+fn init(directory: &Path, template: Starter, compile: bool) -> ExitCode {
+    // Refuses to clobber an existing template, not to use an existing
+    // directory: `init .` in a prepared project directory is the common case,
+    // and overwriting someone's `main.typ` is the thing that actually hurts.
+    if directory.join("main.typ").exists() {
+        eprintln!("error: {} already holds a template", directory.display());
+        return ExitCode::FAILURE;
+    }
+
+    if write_files(directory, template.files()) != ExitCode::SUCCESS {
+        return ExitCode::FAILURE;
+    }
+
     // The directory name doubles as the template id in the hint below, and as
     // the name of the rendered file: `init ./invoice` should not leave a
     // `hello.pdf` behind.
@@ -617,7 +641,7 @@ fn init(directory: &Path, template: Starter, compile: bool) -> ExitCode {
         let entrypoint = directory.join("main.typ");
         let output = directory.join(format!("{name}.pdf"));
 
-        if crate::cli::compile::run(entrypoint, Some(output)) != ExitCode::SUCCESS {
+        if crate::cli::compile::run(entrypoint, Some(output), None) != ExitCode::SUCCESS {
             return ExitCode::FAILURE;
         }
     }
