@@ -131,8 +131,10 @@
         (
           business.address.street,
           business.address.postcode + " " + business.address.city,
-          if "vat_id" in business {
+          if business.at("vat_id", default: none) != none {
             strings.vat_id + " " + business.vat_id
+          } else if business.at("tax_number", default: none) != none {
+            strings.tax_number + " " + business.tax_number
           },
         ),
       ),

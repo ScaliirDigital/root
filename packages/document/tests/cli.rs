@@ -1720,6 +1720,96 @@ fn compile_renders_two_brands_with_one_template() {
 }
 
 #[test]
+fn the_invoice_footer_shows_the_vat_id_or_the_tax_number() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "documents/brand");
+    let template = temp.path().join("documents/sales/invoice");
+    let pdf = temp.path().join("invoice.pdf");
+
+    assert_success(&run(&mut init_invoice(&template, &brand)));
+
+    let identity = fs::read(brand.join("identity.json")).expect("failed to read identity");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&identity).expect("failed to parse identity");
+    identity["business"]
+        .as_object_mut()
+        .expect("business is not an object")
+        .remove("vat_id");
+
+    let vat_id = "DE123456789";
+    let tax_number = "12/345/67890";
+    let cases = [
+        (serde_json::json!({ "vat_id": vat_id }), Some("vat_id")),
+        (
+            serde_json::json!({ "vat_id": vat_id, "tax_number": tax_number }),
+            Some("vat_id"),
+        ),
+        (
+            serde_json::json!({ "tax_number": tax_number }),
+            Some("tax_number"),
+        ),
+        (
+            serde_json::json!({ "vat_id": null, "tax_number": tax_number }),
+            Some("tax_number"),
+        ),
+        (serde_json::json!({}), None),
+        (
+            serde_json::json!({ "vat_id": null, "tax_number": null }),
+            None,
+        ),
+    ];
+
+    let repository = repository_invoice();
+
+    for language in ["de.json", "en.json"] {
+        // `compile` only renders German. Writing each language file over
+        // `de.json` is how the English label gets covered.
+        let strings = &repository[Path::new(language)];
+        fs::write(template.join("de.json"), strings).expect("failed to write strings");
+        let strings: serde_json::Value =
+            serde_json::from_slice(strings).expect("failed to parse strings");
+
+        for (numbers, expected) in &cases {
+            let mut identity = identity.clone();
+            identity["business"]
+                .as_object_mut()
+                .expect("business is not an object")
+                .extend(numbers.as_object().expect("not an object").clone());
+            fs::write(brand.join("identity.json"), identity.to_string())
+                .expect("failed to write identity");
+
+            assert_success(&run(document()
+                .arg("compile")
+                .arg(template.join("main.typ"))
+                .arg("--output")
+                .arg(&pdf)));
+
+            let text = lopdf::Document::load(&pdf)
+                .expect("failed to load pdf")
+                .extract_text(&[1])
+                .expect("failed to extract text");
+
+            for (key, number) in [("vat_id", vat_id), ("tax_number", tax_number)] {
+                let label = strings[key].as_str().expect("missing label");
+
+                if *expected == Some(key) {
+                    let line = format!("{label} {number}");
+                    assert!(
+                        text.contains(&line),
+                        "{language}, {numbers}: expected `{line}`, page text:\n{text}"
+                    );
+                } else {
+                    assert!(
+                        !text.contains(label),
+                        "{language}, {numbers}: unexpected `{label}`, page text:\n{text}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn check_accepts_a_brand_and_ignores_its_hidden_files() {
     let temp = temp();
     let brand = init_brand(temp.path(), "brand");

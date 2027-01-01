@@ -13,5 +13,6 @@
   "bank_details": "Bankverbindung",
   "page": "Seite",
   "of": "von",
-  "vat_id": "USt-IdNr."
+  "vat_id": "USt-IdNr.",
+  "tax_number": "Steuernummer"
 }
