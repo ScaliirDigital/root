@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use super::{
-    DocumentKind, DocumentSpec, Error, Profile,
+    DocumentKind, DocumentSpec, Error, IDENTITY, Identity, Invoice, Profile,
     engine::{CompileError, Engine, RenderOptions},
     files::Files,
     finalize_pdf,
@@ -94,6 +94,137 @@ fn renders_the_invoice() {
         }
         Err(error) => panic!("{error:#?}"),
     }
+}
+
+/// The sample request with one untaxed line of 100.00 per category and reason.
+/// Checked like the server checks it, so the tests only render valid invoices.
+fn untaxed_invoice(entries: &[(&str, &str)]) -> serde_json::Value {
+    let mut data = request_data("invoice");
+    let net = format!("{}.00", entries.len() * 100);
+
+    data["customer"]["vat_id"] = "DE987654321".into();
+    data["lines"] = entries
+        .iter()
+        .map(|(category, reason)| {
+            serde_json::json!({
+                "name": "Service",
+                "quantity": "1",
+                "unit": "LS",
+                "unit_price": "100.00",
+                "net": "100.00",
+                "tax": { "category": category, "rate": "0", "exemption_reason": reason },
+            })
+        })
+        .collect();
+    data["totals"] = serde_json::json!({
+        "net": net,
+        "tax": "0.00",
+        "gross": net,
+        "due": net,
+        "breakdown": entries
+            .iter()
+            .map(|(category, reason)| {
+                serde_json::json!({
+                    "category": category,
+                    "rate": "0",
+                    "net": "100.00",
+                    "tax": "0.00",
+                    "exemption_reason": reason,
+                })
+            })
+            .collect::<Vec<_>>(),
+    });
+
+    let identity = std::fs::read(template_root("invoice").join("../../brand").join(IDENTITY))
+        .expect("failed to read identity");
+    let identity: Identity = serde_json::from_slice(&identity).expect("failed to parse identity");
+
+    serde_json::from_value::<Invoice>(data.clone())
+        .expect("failed to parse invoice")
+        .validate(&identity, Profile::En16931)
+        .unwrap_or_else(|error| panic!("{:?}", error.problems));
+
+    data
+}
+
+fn render_invoice(data: &serde_json::Value) -> Vec<u8> {
+    Engine::new()
+        .render(&invoice(), Some(data), None, &RenderOptions::default())
+        .unwrap_or_else(|error| panic!("{error:#?}"))
+        .pdf
+}
+
+fn invoice_text(data: &serde_json::Value) -> String {
+    lopdf::Document::load_mem(&render_invoice(data))
+        .expect("failed to load pdf")
+        .extract_text(&[1])
+        .expect("failed to extract text")
+}
+
+#[test]
+fn the_invoice_shows_each_exemption_reason_once_below_the_summary() {
+    let cases = [
+        (vec![("E", "Exempt service")], vec!["Exempt service"]),
+        (
+            vec![("E", "No VAT charged"), ("O", "No VAT charged")],
+            vec!["No VAT charged"],
+        ),
+        (
+            vec![("E", "Exempt service"), ("G", "Export delivery")],
+            vec!["Exempt service", "Export delivery"],
+        ),
+        (
+            vec![("AE", "Liability shifted"), ("E", "Exempt service")],
+            vec!["Exempt service"],
+        ),
+    ];
+
+    for (entries, reasons) in cases {
+        let text = invoice_text(&untaxed_invoice(&entries));
+        let (_, below) = text.split_once("Gesamt").expect("missing summary");
+
+        for reason in reasons {
+            assert_eq!(text.matches(reason).count(), 1, "{entries:?}:\n{text}");
+            assert!(below.contains(reason), "{entries:?}:\n{text}");
+        }
+
+        assert!(!text.contains("Liability shifted"), "{entries:?}:\n{text}");
+    }
+}
+
+#[test]
+fn the_invoice_shows_an_exemption_reason_as_given() {
+    let reason = r#"*A* _b_ #c $d$ -- "e" 'f' <g> & § 4"#;
+    let text = invoice_text(&untaxed_invoice(&[("E", reason)]));
+
+    assert!(text.contains(reason), "expected `{reason}`:\n{text}");
+}
+
+/// The reason a standard rate carries is printed like any other.
+#[test]
+fn the_invoice_shows_the_reason_of_a_taxed_entry() {
+    let mut data = request_data("invoice");
+    data["totals"]["breakdown"][0]["exemption_reason"] = "Special scheme".into();
+
+    assert!(invoice_text(&data).contains("Special scheme"));
+}
+
+#[test]
+fn an_invoice_without_a_reason_to_show_stays_the_same() {
+    let sample = request_data("invoice");
+
+    for reason in [serde_json::Value::Null, "".into()] {
+        let mut data = sample.clone();
+        data["totals"]["breakdown"][0]["exemption_reason"] = reason;
+
+        assert_eq!(render_invoice(&sample), render_invoice(&data));
+    }
+
+    assert_eq!(
+        render_invoice(&untaxed_invoice(&[("AE", "Liability shifted")])),
+        render_invoice(&untaxed_invoice(&[("AE", "Another reason")])),
+        "reverse charge must keep its own note"
+    );
 }
 
 /// Missing data is a compile error, not a silently empty document.

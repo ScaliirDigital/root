@@ -13,5 +13,6 @@
   "bank_details": "Bank details",
   "page": "Page",
   "of": "of",
-  "vat_id": "VAT ID"
+  "vat_id": "VAT ID",
+  "tax_number": "Tax number"
 }
