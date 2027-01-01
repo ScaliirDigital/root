@@ -98,9 +98,10 @@ documents/
   sales/invoice/
     __data/request.json     an example request, for editing locally and for the
                             validation at publish
-    brand.typ               partials and assets, imported by path
     de.json, en.json
-    main.typ                the entrypoint
+    format.typ              the formatters for dates, amounts and rates
+    layout.typ              the building blocks of the page
+    main.typ                the entrypoint: reads the inputs and composes the page
     template.json           the settings: which brand the template reads
   sales/quote/
 ```
@@ -128,7 +129,7 @@ and an upload that contains one is refused.
 
 `entrypoint` defaults to `main.typ` and only needs naming for file sets with
 several roots. Each uploaded part's filename becomes its path inside the
-bundle, so `#import "brand.typ"` resolves and subdirectories survive.
+bundle, so `#import "layout.typ"` resolves and subdirectories survive.
 
 A template reaches nothing outside its own file set and its brand: no file system
 resolver, no package resolver, no network. Not providing them *is* the sandbox.

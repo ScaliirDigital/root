@@ -1,8 +1,12 @@
-// Entrypoint. Composition and conditionals happen HERE, in typst -- not by
-// assembling strings in Rust. That is the whole point of the engine choice:
-// the data stays data and never becomes syntax.
+// Entrypoint. It reads the inputs and composes the page. `layout.typ` holds the
+// building blocks and `format.typ` the formatters; neither reads a file.
+//
+// Composition and conditionals happen HERE, in typst -- not by assembling strings
+// in Rust. That is the whole point of the engine choice: the data stays data and
+// never becomes syntax.
 
-#import "brand.typ": base, letterhead, recipient_block, summary, money, percent, colors
+#import "format.typ": date, money, percent
+#import "layout.typ": colors, footer, header, recipient, setup, summary
 
 // Two sources, two lifetimes.
 //
@@ -71,27 +75,20 @@
 
 #let currency = data.currency
 
-// The data carries ISO dates; the document shows the local form.
-#let show_date(iso) = {
-  let parts = iso.split("-")
-  parts.at(2) + "." + parts.at(1) + "." + parts.at(0)
-}
-
 // UNTDID 5305 `AE`: the customer owes the VAT, so the invoice charges none.
 #let reverse_charge = data.totals.breakdown.any(entry => entry.category == "AE")
 
 // ---------------------------------------------------------------------------
 
-#show: base.with(
-  title: strings.invoice + " " + data.number,
-  business: identity.business,
-  payment: identity.at("payment", default: (:)),
-  strings: strings,
+#show: setup.with(
   lang: lang,
+  footer: footer(identity.business, identity.at("payment", default: (:)), strings),
 )
 
-#letterhead(identity.business)
-#recipient_block(data.customer)
+// The logo belongs to the brand, not to the invoice data: its path is fixed, and
+// a path in the data would be a way to reference something outside the bundle.
+#header(identity.business, image("../../brand/logo.svg"))
+#recipient(data.customer)
 
 #v(16pt)
 
@@ -101,7 +98,7 @@
   text(size: 14pt, weight: "bold")[
     #strings.invoice #data.number
   ],
-  text(fill: colors.muted)[#show_date(data.issued)],
+  text(fill: colors.muted)[#date(data.issued)],
 )
 
 #v(12pt)
