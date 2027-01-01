@@ -1391,6 +1391,45 @@ fn the_invoice_layout_and_formatters_read_no_files() {
     }
 }
 
+/// `document` attaches the XML itself, so nothing may suggest code for it.
+#[test]
+fn the_invoice_template_and_the_documentation_show_no_code_for_the_xml() {
+    let mut texts: Vec<_> = repository_invoice()
+        .into_iter()
+        .map(|(path, content)| {
+            let content = String::from_utf8(content).expect("a template file is not utf-8");
+            (path.display().to_string(), content)
+        })
+        .collect();
+
+    texts.push((
+        "README.md".to_owned(),
+        include_str!("../README.md").to_owned(),
+    ));
+
+    for command in [
+        &[][..],
+        &["compile"],
+        &["serve"],
+        &["brand"],
+        &["template"],
+        &["template", "check"],
+        &["template", "init"],
+        &["template", "publish"],
+    ] {
+        let output = run(document().args(command).arg("--help"));
+
+        assert_success(&output);
+        texts.push((format!("{command:?} --help"), stdout(&output)));
+    }
+
+    for (name, text) in texts {
+        for term in ["has_xml", "pdf.attach", "request.attachment"] {
+            assert!(!text.contains(term), "{name} contains `{term}`");
+        }
+    }
+}
+
 #[test]
 fn init_writes_the_same_brand_path_from_every_directory() {
     let temp = temp();

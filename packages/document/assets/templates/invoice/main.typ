@@ -24,21 +24,6 @@
   panic("render data is required")
 }
 
-// The XML half of a hybrid invoice, when one is sent. The host supplies the
-// name of the attachment, because Typst derives it from a path and a reader only
-// finds `factur-x.xml`. The XMP metadata that declares what this attachment
-// means is added after the render -- Typst cannot write it.
-#if request.at("has_xml", default: false) {
-  pdf.attach(
-    request.attachment,
-    read("__data/factur-x.xml", encoding: none),
-    relationship: "alternative",
-    mime-type: "text/xml",
-    description: "Factur-X invoice data",
-  )
-}
-
-
 // ---------------------------------------------------------------------------
 // Locale
 // ---------------------------------------------------------------------------

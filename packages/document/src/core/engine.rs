@@ -16,7 +16,9 @@ use serde::Serialize;
 use typst::{
     Library, LibraryExt,
     diag::{FileError, FileResult},
-    foundations::{Bytes, Datetime, Duration},
+    foundations::{Bytes, Datetime, Duration, NativeElement, Repr},
+    introspection::Introspector,
+    pdf::AttachElem,
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot},
     text::{Font, FontBook},
     utils::LazyHash,
@@ -77,12 +79,20 @@ static FONTS: LazyLock<Fonts> = LazyLock::new(|| {
 /// The generated XML, which the host injects beside the request.
 const XML: &str = "__data/factur-x.xml";
 
-/// The path under which a template attaches the XML.
+/// The name under which a reader looks for the XML.
+const ATTACHMENT: &str = "factur-x.xml";
+
+/// The generated file that attaches the XML and includes the template.
 ///
-/// Typst names an attachment by its path from the root. A reader looks for
-/// exactly `factur-x.xml`, so the path has to lead to the root, however deep the
-/// template lies.
-const ATTACHMENT: &str = "/factur-x.xml";
+/// Typst names an attachment by its path from the root, so this file lies there,
+/// however deep the template lies. The identifier is unique: no path leads to
+/// it, so a template may have a `document.typ` of its own. Typst never frees an
+/// identifier, so there is one per process.
+static ENTRY: LazyLock<FileId> = LazyLock::new(|| {
+    let path = VirtualPath::new("document.typ").expect("a valid path");
+
+    FileId::unique(RootedPath::new(VirtualRoot::Project, path))
+});
 
 // ---------------------------------------------------------------------------
 // Options
@@ -174,6 +184,8 @@ pub enum CompileError {
 struct Template {
     /// The template directory, see [`template_directory`].
     directory: VirtualPath,
+    /// The content of [`ENTRY`].
+    entry: Source,
     main: FileId,
     request: FileId,
     xml: FileId,
@@ -212,10 +224,13 @@ impl Template {
             )));
         }
 
+        let xml = file_id(&directory, &files.beside_entrypoint(XML))?;
+
         Ok(Self {
+            entry: Source::new(*ENTRY, entry(main, xml)),
             main,
             request: file_id(&directory, &files.beside_entrypoint(REQUEST))?,
-            xml: file_id(&directory, &files.beside_entrypoint(XML))?,
+            xml,
             directory,
             sources,
             binaries,
@@ -230,9 +245,6 @@ impl Template {
 #[derive(Serialize)]
 struct Request<'a> {
     data: Option<&'a serde_json::Value>,
-    has_xml: bool,
-    /// Always [`ATTACHMENT`].
-    attachment: &'a str,
 }
 
 /// One Typst compilation.
@@ -258,10 +270,18 @@ impl typst::World for Compilation<'_> {
     }
 
     fn main(&self) -> FileId {
-        self.template.main
+        if self.xml.is_some() {
+            *ENTRY
+        } else {
+            self.template.main
+        }
     }
 
     fn source(&self, id: FileId) -> FileResult<Source> {
+        if id == *ENTRY {
+            return Ok(self.template.entry.clone());
+        }
+
         self.template
             .sources
             .get(&id)
@@ -357,14 +377,8 @@ impl Engine {
             }
         };
 
-        let request = Bytes::new(
-            serde_json::to_vec(&Request {
-                data,
-                has_xml: xml.is_some(),
-                attachment: ATTACHMENT,
-            })
-            .expect("a json value serializes"),
-        );
+        let request =
+            Bytes::new(serde_json::to_vec(&Request { data }).expect("a json value serializes"));
 
         let xml = xml.map(|xml| Bytes::from_string(xml.to_owned()));
 
@@ -399,6 +413,18 @@ impl Engine {
         };
 
         let warnings = messages(&compiled.warnings);
+
+        // Typst itself reports a duplicate name only during the export, where it
+        // would count as our problem.
+        if compilation.xml.is_some() && attaches_xml(&document) {
+            return Err(CompileError::Template {
+                errors: vec![format!(
+                    "the template attaches `{ATTACHMENT}` itself: remove it, because `document` \
+                     attaches the XML of an invoice"
+                )],
+                warnings,
+            });
+        }
 
         let pdf = typst_pdf::pdf(&document, &pdf_options(options))
             .map_err(|errors| CompileError::Export(format!("{errors:#?}")))?;
@@ -486,6 +512,38 @@ fn file_id(directory: &VirtualPath, path: &str) -> Result<FileId, CompileError> 
     Ok(RootedPath::new(VirtualRoot::Project, vpath).intern())
 }
 
+/// Writes the content of [`ENTRY`].
+fn entry(main: FileId, xml: FileId) -> String {
+    // `repr` quotes a path as Typst reads it.
+    let path = |id: FileId| id.vpath().get_with_slash().repr();
+
+    format!(
+        r#"#pdf.attach(
+  "{ATTACHMENT}",
+  read({xml}, encoding: none),
+  relationship: "alternative",
+  mime-type: "text/xml",
+  description: "Factur-X invoice data",
+)
+#include {main}
+"#,
+        xml = path(xml),
+        main = path(main),
+    )
+}
+
+/// Whether the template attaches a file with the name of the XML, in whichever
+/// directory.
+fn attaches_xml(document: &PagedDocument) -> bool {
+    document
+        .introspector()
+        .query(&AttachElem::ELEM.select())
+        .iter()
+        .filter(|element| element.span().id() != Some(*ENTRY))
+        .filter_map(|element| element.to_packed::<AttachElem>())
+        .any(|attachment| attachment.path.derived.rsplit('/').next() == Some(ATTACHMENT))
+}
+
 /// Asks the decoder that later renders the image, so the two agree on what an
 /// SVG image is.
 pub(super) fn is_svg(bytes: &[u8]) -> bool {
@@ -548,6 +606,32 @@ mod tests {
 
     fn render(files: &Files) -> Result<Document, CompileError> {
         Engine::new().render(files, None, None, &RenderOptions::default())
+    }
+
+    fn render_invoice(files: &Files) -> Result<Document, CompileError> {
+        Engine::new().render(files, None, Some("<invoice/>"), &RenderOptions::default())
+    }
+
+    /// The names of all attachments, sorted.
+    fn attachments(document: &Document) -> Vec<String> {
+        let pdf = lopdf::Document::load_mem(&document.pdf).expect("load pdf");
+        let mut names: Vec<_> = pdf
+            .objects
+            .values()
+            .filter_map(|object| object.as_dict().ok())
+            .filter(|dictionary| dictionary.has_type(b"Filespec"))
+            .map(|dictionary| {
+                let name = dictionary
+                    .get(b"F")
+                    .and_then(lopdf::Object::as_str)
+                    .expect("the attachment has no name");
+
+                String::from_utf8_lossy(name).into_owned()
+            })
+            .collect();
+
+        names.sort();
+        names
     }
 
     /// The whole failure as text, diagnostics included.
@@ -623,41 +707,138 @@ mod tests {
             .expect("attachment is available to the template");
     }
 
-    /// A reader finds the XML only under this exact name. The data lies beside
-    /// the entrypoint, not in the template directory.
+    // -----------------------------------------------------------------------
+    // Invoice XML
+    // -----------------------------------------------------------------------
+
+    /// A reader finds the XML only under this exact name.
     #[test]
-    fn names_the_attachment_factur_x_at_every_depth() {
-        const SOURCE: &str = r#"#pdf.attach(
-  json("__data/request.json").attachment,
-  read("__data/factur-x.xml", encoding: none),
-)"#;
+    fn attaches_the_xml_at_every_depth() {
+        for entrypoint in ["main.typ", "src/main.typ", r#"a "b"/main.typ"#] {
+            for brand in [
+                "brand/logo.svg",
+                "../brand/logo.svg",
+                "../../brand/logo.svg",
+            ] {
+                let files = files(entrypoint, &[(entrypoint, "ok"), (brand, "")]);
+                let document = render_invoice(&files).expect("render");
 
-        for brand in [
-            "brand/logo.svg",
-            "../brand/logo.svg",
-            "../../brand/logo.svg",
+                assert_eq!(
+                    attachments(&document),
+                    ["factur-x.xml"],
+                    "{entrypoint}, {brand}"
+                );
+            }
+        }
+    }
+
+    /// With the brand inside the template, both files have the same path.
+    #[test]
+    fn keeps_a_document_typ_of_the_template() {
+        for brand in ["brand/logo.svg", "../brand/logo.svg"] {
+            let imported = files(
+                "main.typ",
+                &[
+                    ("main.typ", "#import \"document.typ\": content\n#content"),
+                    ("document.typ", r#"#let content = "template""#),
+                    (brand, ""),
+                ],
+            );
+            let entrypoint = files("document.typ", &[("document.typ", "template"), (brand, "")]);
+
+            for files in [imported, entrypoint] {
+                let document = render_invoice(&files).expect("render");
+                let page = lopdf::Document::load_mem(&document.pdf)
+                    .expect("load pdf")
+                    .extract_text(&[1])
+                    .expect("extract text");
+
+                assert!(page.contains("template"), "{brand}: {page}");
+                assert_eq!(attachments(&document), ["factur-x.xml"], "{brand}");
+            }
+
+            let missing = files(
+                "main.typ",
+                &[("main.typ", r#"#include "/document.typ""#), (brand, "")],
+            );
+            let error = render_invoice(&missing).err().expect("expected a failure");
+
+            assert!(format!("{error:?}").contains("file not found"), "{brand}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_template_that_attaches_the_xml() {
+        for (path, name) in [
+            ("factur-x.xml", "factur-x.xml"),
+            ("/factur-x.xml", "factur-x.xml"),
+            ("data/factur-x.xml", "data/factur-x.xml"),
         ] {
-            let files = files("src/main.typ", &[("src/main.typ", SOURCE), (brand, "")]);
+            let source = format!(r#"#pdf.attach("{path}", bytes("own"))"#);
+            let files = files("main.typ", &[("main.typ", &source)]);
 
-            let document = Engine::new()
-                .render(&files, None, Some("<invoice/>"), &RenderOptions::default())
-                .expect("render");
+            let Err(CompileError::Template { errors, .. }) = render_invoice(&files) else {
+                panic!("{path}: expected a template error");
+            };
 
-            let pdf = lopdf::Document::load_mem(&document.pdf).expect("load pdf");
-            let names: Vec<_> = pdf
-                .objects
-                .values()
-                .filter_map(|object| object.as_dict().ok())
-                .filter(|dictionary| dictionary.has_type(b"Filespec"))
-                .map(|dictionary| {
-                    dictionary
-                        .get(b"F")
-                        .and_then(lopdf::Object::as_str)
-                        .expect("the attachment has no name")
-                })
-                .collect();
+            assert_eq!(
+                errors,
+                [
+                    "the template attaches `factur-x.xml` itself: remove it, because `document` \
+                     attaches the XML of an invoice"
+                ],
+                "{path}"
+            );
 
-            assert_eq!(names, [b"factur-x.xml"], "{brand}");
+            let document = render(&files).expect("render without xml");
+
+            assert_eq!(attachments(&document), [name], "{path}");
+        }
+    }
+
+    #[test]
+    fn keeps_the_other_attachments_of_a_template() {
+        let files = files(
+            "main.typ",
+            &[("main.typ", r#"#pdf.attach("terms.txt", bytes("terms"))"#)],
+        );
+
+        let without_xml = render(&files).expect("render without xml");
+        let with_xml = render_invoice(&files).expect("render with xml");
+
+        assert_eq!(attachments(&without_xml), ["terms.txt"]);
+        assert_eq!(attachments(&with_xml), ["factur-x.xml", "terms.txt"]);
+    }
+
+    #[test]
+    fn supplies_only_the_data_in_the_request() {
+        let files = files(
+            "main.typ",
+            &[(
+                "main.typ",
+                r#"#assert.eq(json("__data/request.json").keys(), ("data",))"#,
+            )],
+        );
+
+        render(&files).expect("render without xml");
+        render_invoice(&files).expect("render with xml");
+    }
+
+    /// The generated file does not show in the errors of a template.
+    #[test]
+    fn reports_the_same_errors_with_and_without_xml() {
+        for source in [
+            r#"#read("gone.png")"#,
+            r#"#include "../../gone.typ""#,
+            "#let = 1",
+        ] {
+            let files = files(
+                "src/main.typ",
+                &[("src/main.typ", source), ("../brand/logo.svg", "")],
+            );
+            let error = render_invoice(&files).err().expect("expected a failure");
+
+            assert_eq!(format!("{error:?}"), failure(&files), "{source}");
         }
     }
 

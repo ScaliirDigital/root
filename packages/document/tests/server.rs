@@ -451,8 +451,8 @@ fn render(
 
 /// The text of the first page and the attached XML.
 ///
-/// A reader finds the XML only under its exact name, so every attachment is
-/// checked for it.
+/// A reader finds the XML only under its exact name and by its relationship, so
+/// the properties of the attachment are checked too.
 fn page_and_xml(response: reqwest::blocking::Response) -> (String, String) {
     assert_eq!(response.status(), 200);
 
@@ -460,27 +460,50 @@ fn page_and_xml(response: reqwest::blocking::Response) -> (String, String) {
         .expect("the response is not a pdf");
     let page = pdf.extract_text(&[1]).expect("failed to extract text");
 
-    let names: Vec<_> = pdf
+    let specifications: Vec<_> = pdf
         .objects
         .values()
         .filter_map(|object| object.as_dict().ok())
         .filter(|dictionary| dictionary.has_type(b"Filespec"))
-        .map(|dictionary| {
-            dictionary
-                .get(b"F")
-                .and_then(lopdf::Object::as_str)
-                .expect("the attachment has no name")
-        })
         .collect();
 
-    assert_eq!(names, [b"factur-x.xml"]);
+    let [specification] = specifications[..] else {
+        panic!("expected one attachment, found {}", specifications.len());
+    };
 
-    let attachment = pdf
+    for (key, expected) in [
+        (&b"F"[..], &b"factur-x.xml"[..]),
+        (b"Desc", b"Factur-X invoice data"),
+    ] {
+        let value = specification.get(key).and_then(lopdf::Object::as_str);
+        assert_eq!(value.expect("a property is missing"), expected);
+    }
+
+    assert_eq!(
+        specification
+            .get(b"AFRelationship")
+            .and_then(lopdf::Object::as_name)
+            .expect("the attachment has no relationship"),
+        b"Alternative"
+    );
+
+    let stream = pdf
         .objects
         .values()
         .filter_map(|object| object.as_stream().ok())
         .find(|stream| stream.dict.has_type(b"EmbeddedFile"))
-        .expect("the pdf has no attachment")
+        .expect("the pdf has no attachment");
+
+    assert_eq!(
+        stream
+            .dict
+            .get(b"Subtype")
+            .and_then(lopdf::Object::as_name)
+            .expect("the attachment has no mime type"),
+        b"text/xml"
+    );
+
+    let attachment = stream
         .decompressed_content()
         .expect("failed to decompress the attachment");
 
@@ -488,6 +511,26 @@ fn page_and_xml(response: reqwest::blocking::Response) -> (String, String) {
         page,
         String::from_utf8(attachment).expect("the xml is not utf-8"),
     )
+}
+
+/// Publishes `source` as a template of the user's own and renders it as an
+/// invoice. The fixture has no `document` block, so publishing renders no invoice.
+fn render_own_invoice(service: &Service, source: &str) -> reqwest::blocking::Response {
+    let _brand = publish_sample_brand(service, "acme");
+
+    let response = publish_files(
+        service,
+        "own",
+        "src/main.typ",
+        r#"{"brand":{"id":"acme","version":1},"data":{}}"#,
+        &[
+            ("src/main.typ", source),
+            ("src/template.json", r#"{"brand":"../../brand"}"#),
+        ],
+    );
+    assert_eq!(response.status(), 201);
+
+    render(service, "own", &branded_invoice_request("acme", 1))
 }
 
 /// Runs a `document brand` command against the service.
@@ -1554,6 +1597,34 @@ fn an_archival_render_carries_zugferd_metadata() {
         packet.matches("<pdfaExtension:schemas>").count(),
         1,
         "a second extension bag invalidates the whole packet"
+    );
+}
+
+#[test]
+fn a_template_without_code_for_the_xml_carries_it() {
+    let service = Service::start();
+
+    let (page, xml) = page_and_xml(render_own_invoice(&service, "Own template"));
+
+    assert!(page.contains("Own template"), "page text:\n{page}");
+    assert!(xml.contains("2026-0042"), "no invoice number in:\n{xml}");
+}
+
+#[test]
+fn a_template_that_attaches_the_xml_is_rejected_as_an_invoice() {
+    let service = Service::start();
+
+    let response = render_own_invoice(&service, r#"#pdf.attach("factur-x.xml", bytes("<own/>"))"#);
+
+    assert_eq!(response.status(), 422);
+
+    let body = response.text().expect("no body");
+    assert!(
+        body.contains(
+            "the template attaches `factur-x.xml` itself: remove it, because `document` \
+             attaches the XML of an invoice"
+        ),
+        "unexpected error: {body}"
     );
 }
 
