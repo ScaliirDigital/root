@@ -73,30 +73,48 @@ impl Files {
         ContentHash(*hasher.finalize().as_bytes())
     }
 
-    /// Checks the two invariants that need no compiler: the entrypoint exists,
-    /// and no path escapes the virtual root.
+    /// Checks the invariants that need no compiler: the entrypoint exists, no
+    /// path escapes the virtual root, every path has one spelling, and nothing
+    /// shadows what the host injects.
     ///
-    /// The second is a security boundary, not a plausibility check. The
+    /// The paths are a security boundary, not a plausibility check. The
     /// resolver should already be incapable of escaping, but this runs first
-    /// and costs nothing -- defence in depth.
+    /// and costs nothing -- defence in depth. Typst drops empty and `.`
+    /// segments, so a path with one would be a second name for another file.
     ///
     /// # Errors
     ///
     /// [`FilesError::MissingEntrypoint`] if the entrypoint is not part of the
-    /// set, [`FilesError::IllegalPath`] for an absolute path or one containing
-    /// `..`.
+    /// set, [`FilesError::IllegalPath`] for a path with an empty, `.` or `..`
+    /// segment, which includes an absolute path, and [`FilesError::Reserved`]
+    /// for a path in [`DATA`].
     pub fn validate(&self) -> Result<(), FilesError> {
         if !self.content.contains_key(&self.entrypoint) {
             return Err(FilesError::MissingEntrypoint(self.entrypoint.clone()));
         }
 
         for path in self.content.keys() {
-            if path.starts_with('/') || path.split('/').any(|segment| segment == "..") {
+            if path
+                .split('/')
+                .any(|segment| matches!(segment, "" | "." | ".."))
+            {
                 return Err(FilesError::IllegalPath(path.clone()));
+            }
+
+            if path.rsplit('/').skip(1).any(|directory| directory == DATA) {
+                return Err(FilesError::Reserved(path.clone()));
             }
         }
 
         Ok(())
+    }
+
+    /// The path of `name` in the directory of the entrypoint.
+    pub(super) fn beside_entrypoint(&self, name: &str) -> VirtualPath {
+        match self.entrypoint.rsplit_once('/') {
+            Some((directory, _)) => format!("{directory}/{name}"),
+            None => name.to_owned(),
+        }
     }
 
     /// Reads a template directory, keyed by path relative to `root`.
@@ -106,8 +124,9 @@ impl Files {
     /// would receive. Nested paths are kept as they are, so
     /// `#import "components/header.typ"` resolves exactly as it does on disk.
     ///
-    /// Everything under [`INTERNAL_PREFIX`] is excluded: those files are
-    /// injected per request, and a published copy would shadow the real data.
+    /// Every directory named [`DATA`] is left out without reading it: those
+    /// files are injected per request, and a published copy would shadow the
+    /// real data.
     ///
     /// # Errors
     ///
@@ -117,7 +136,6 @@ impl Files {
     pub fn read_dir(root: &std::path::Path, entrypoint: &str) -> Result<Self, FilesError> {
         let mut content = BTreeMap::new();
         collect(root, root, &mut content)?;
-        content.retain(|path, _| !path.starts_with(INTERNAL_PREFIX));
 
         Ok(Self {
             entrypoint: entrypoint.to_owned(),
@@ -132,12 +150,13 @@ impl Files {
 /// the bundle never does, because the real one arrives per document.
 pub const REQUEST: &str = "__data/request.json";
 
-/// Reserved for what the host injects at render time.
+/// The directory reserved, at every depth, for what the host injects at render
+/// time.
 ///
 /// A template directory may carry these files so it compiles locally in an
 /// editor, but they never enter the bundle: the engine supplies them per
 /// request, and a published copy would shadow the real data.
-pub const INTERNAL_PREFIX: &str = "__data/";
+pub(super) const DATA: &str = "__data";
 
 /// Ceilings that apply wherever a bundle enters the system -- an upload or a
 /// directory read. Defined once so the two paths cannot drift apart and start
@@ -193,7 +212,10 @@ fn collect_entries(
         }
 
         if metadata.is_dir() {
-            collect(root, &path, content)?;
+            if name != DATA {
+                collect(root, &path, content)?;
+            }
+
             continue;
         }
 
@@ -245,6 +267,8 @@ pub enum FilesError {
     MissingEntrypoint(VirtualPath),
     #[error("illegal virtual path: `{0}`")]
     IllegalPath(VirtualPath),
+    #[error("`{0}` lies in `{DATA}`, which is reserved for the data of a request")]
+    Reserved(VirtualPath),
     #[error("`{path}` could not be read")]
     Unreadable {
         path: String,
@@ -381,12 +405,35 @@ mod tests {
 
     #[test]
     fn rejects_traversal() {
-        for path in ["../etc/passwd", "a/../../etc/passwd", "/etc/passwd"] {
+        for path in [
+            "../etc/passwd",
+            "a/../../etc/passwd",
+            "/etc/passwd",
+            "./brand/logo.svg",
+            "a/./b.typ",
+            "a//b.typ",
+            "a/",
+        ] {
             let error = files("main.typ", &["main.typ", path])
                 .validate()
-                .expect_err("path escapes the root");
+                .expect_err("path escapes the root or has a second spelling");
 
             assert!(error.to_string().contains("illegal virtual path"));
+        }
+    }
+
+    /// A published bundle must not be able to shadow what the host injects.
+    #[test]
+    fn rejects_the_reserved_directory_at_every_depth() {
+        for path in [REQUEST, "src/__data/request.json", "a/__data/b/c.typ"] {
+            let error = files("main.typ", &["main.typ", path])
+                .validate()
+                .expect_err("path is reserved");
+
+            assert_eq!(
+                error.to_string(),
+                format!("`{path}` lies in `__data`, which is reserved for the data of a request")
+            );
         }
     }
 
@@ -402,6 +449,7 @@ mod tests {
         write(root.path(), "components/header.typ", b"= header");
         write(root.path(), "strings.json", b"{}");
         write(root.path(), REQUEST, b"{}");
+        write(root.path(), "components/__data/request.json", b"{}");
         write(root.path(), ".hidden", b"ignored");
         write(root.path(), ".git/config", b"ignored");
 
@@ -412,7 +460,7 @@ mod tests {
 
         // Assets belong to the template; the injected request does not.
         assert!(files.content.contains_key("strings.json"));
-        assert!(!files.content.contains_key(REQUEST));
+        assert!(files.content.keys().all(|path| !path.contains(DATA)));
 
         // Hidden entries are skipped, directories and all.
         assert!(!files.content.contains_key(".hidden"));
@@ -472,6 +520,23 @@ mod tests {
         let error = Files::read_dir(root.path(), "main.typ").expect_err("symlinks are refused");
 
         assert!(error.to_string().contains("illegal virtual path"));
+    }
+
+    /// A link is refused wherever the directory is read, so this only passes if
+    /// `__data` is not.
+    #[cfg(unix)]
+    #[test]
+    fn does_not_read_the_reserved_directory() {
+        let root = tempfile::tempdir().expect("temporary directory");
+
+        write(root.path(), "main.typ", b"= ok");
+        write(root.path(), REQUEST, b"{}");
+        std::os::unix::fs::symlink("/etc/passwd", root.path().join("__data/link.json"))
+            .expect("create symlink");
+
+        let files = Files::read_dir(root.path(), "main.typ").expect("read template directory");
+
+        assert_eq!(files.content.len(), 1);
     }
 
     #[cfg(unix)]

@@ -21,7 +21,7 @@ pub fn run(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> Exi
 async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> ExitCode {
     // The bundle is the entrypoint's directory: the same set the server would
     // receive, so a local compile cannot succeed on files a publish would miss.
-    let Some(root) = input.parent() else {
+    let Some(directory) = input.parent() else {
         eprintln!("error: input has no parent directory");
         return ExitCode::FAILURE;
     };
@@ -31,7 +31,10 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
         return ExitCode::FAILURE;
     };
 
-    let mut files = match Files::read_dir(root, entrypoint) {
+    // The parent of a bare `main.typ` is empty, which no file system call takes.
+    let directory = Path::new(".").join(directory);
+
+    let mut files = match Files::read_template(&directory, entrypoint) {
         Ok(files) => files,
         Err(error) => {
             eprintln!("error: {error}");
@@ -39,14 +42,7 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
         }
     };
 
-    if let Err(error) = files.validate() {
-        eprintln!("error: {error}");
-        return ExitCode::FAILURE;
-    }
-
-    if let Some(brand) = brand
-        && let Err(error) = files.add_brand(root, brand)
-    {
+    if let Err(error) = files.add_brand(&directory, brand) {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
@@ -56,7 +52,7 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
     //
     // Only the `data` half is passed on -- the rest of the request is context
     // the engine derives itself.
-    let path = root.join(REQUEST);
+    let path = input.with_file_name(REQUEST);
     let data = if path.exists() {
         match fs::read(&path).map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes)) {
             Ok(Ok(request)) => request.get("data").cloned(),

@@ -7,7 +7,9 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::{
     cli::styles,
-    core::{CompileError, Files, Job, Limits, REQUEST, RenderOptions, compile},
+    core::{
+        CompileError, Files, Job, Limits, REQUEST, RenderOptions, TEMPLATE, brand_from, compile,
+    },
 };
 
 /// The part of the publish response worth showing. Everything else the server
@@ -22,15 +24,15 @@ struct PublishedVersion {
 pub(crate) enum Command {
     /// Validate a local template directory.
     ///
-    /// By convention, the directory contains `main.typ` as its entrypoint
-    /// and `__data/request.json` as its example request. It may contain assets
-    /// and nested component directories.
+    /// By convention, the directory contains `main.typ` as its entrypoint,
+    /// `__data/request.json` as its example request, and `template.json` if it
+    /// reads a brand. It may contain assets and nested component directories.
     #[command(after_help = "\
 Examples:
-  document template check ./invoice
-  document template check ./invoice --entrypoint src/main.typ
-  document template check ./invoice --data examples/reverse-charge.json
-  document template check ./invoice --brand ./brand
+  document template check ./documents/invoice
+  document template check ./documents/invoice --entrypoint src/main.typ
+  document template check ./documents/invoice --data examples/reverse-charge.json
+  document template check ./documents/sales/invoice --brand ./documents/brand
 ")]
     Check {
         /// Root directory of the template bundle.
@@ -42,11 +44,11 @@ Examples:
 
         /// Example render request, relative to the current directory.
         ///
-        /// Defaults to `__data/request.json` in the template directory.
+        /// Defaults to `__data/request.json` beside the entrypoint.
         #[arg(long)]
         data: Option<PathBuf>,
 
-        /// Brand directory the template reads as `/brand`.
+        /// Brand directory to use instead of the one `template.json` names.
         #[arg(long, value_name = "DIRECTORY")]
         brand: Option<PathBuf>,
     },
@@ -58,10 +60,10 @@ Examples:
     /// renders.
     #[command(after_help = "\
 Examples:
-  document template publish invoice ./invoice
-  document template publish invoice ./invoice --server https://documents.example.com
-  document template publish invoice ./invoice --data examples/reverse-charge.json
-  document template publish invoice ./invoice --brand acme@1
+  document template publish invoice ./documents/invoice
+  document template publish invoice ./documents/invoice --server https://documents.example.com
+  document template publish invoice ./documents/invoice --data examples/reverse-charge.json
+  document template publish invoice ./documents/invoice --brand acme@1
 ")]
     Publish {
         /// Stable identifier of the template.
@@ -80,11 +82,11 @@ Examples:
 
         /// Example render request, relative to the current directory.
         ///
-        /// Defaults to `__data/request.json` in the template directory.
+        /// Defaults to `__data/request.json` beside the entrypoint.
         #[arg(long)]
         data: Option<PathBuf>,
 
-        /// Published brand for the test render.
+        /// Published brand for the validation.
         ///
         /// Replaces a brand named in the example request. It is not stored with
         /// the template.
@@ -149,8 +151,8 @@ Examples:
     #[command(after_help = "\
 Examples:
   document template init ./hello
-  document template init ./invoice --template invoice
-  document template init ./invoice --template invoice --compile --brand ./brand
+  document template init ./documents/sales/invoice --template invoice --brand ./documents/brand
+  document template init ./documents/invoice --template invoice --brand ./documents/brand --compile
 ")]
     Init {
         /// Directory to write into. An existing `main.typ` is never replaced.
@@ -164,7 +166,12 @@ Examples:
         #[arg(long)]
         compile: bool,
 
-        /// Brand directory the template reads as `/brand`.
+        /// Brand directory the template reads. It does not have to exist yet.
+        ///
+        /// Its path relative to the template is written to `template.json`. The
+        /// template has to lie below the directory that contains the brand, at
+        /// most 4 levels deep.
+        /// Required for the invoice template.
         #[arg(long, value_name = "DIRECTORY")]
         brand: Option<PathBuf>,
     },
@@ -236,49 +243,44 @@ fn check(
     fixture: Option<&Path>,
     brand: Option<&Path>,
 ) -> ExitCode {
+    // The output names the template and its files without the directories above.
+    let name = Path::new(directory.file_name().unwrap_or(".".as_ref()));
+    let prefix = format!("`{}", directory.join("").display());
+    let fail = |error: String| broken(name, &[error.replace(&prefix, "`")], &[]);
+
     let Some(entrypoint) = entrypoint.to_str() else {
-        return broken(
-            directory,
-            &["entrypoint is not valid utf-8".to_owned()],
-            &[],
-        );
+        return fail("entrypoint is not valid utf-8".to_owned());
     };
 
-    let mut files = match Files::read_dir(directory, entrypoint) {
+    let mut files = match Files::read_template(directory, entrypoint) {
         Ok(files) => files,
-        Err(error) => return broken(directory, &[error.to_string()], &[]),
+        Err(error) => return fail(error.to_string()),
     };
 
-    if let Err(error) = files.validate() {
-        return broken(directory, &[error.to_string()], &[]);
-    }
+    // Before the brand is added: it is not part of what gets published.
+    let files_count = files.content.len();
+    let files_hash = files.hash();
 
-    if let Some(brand) = brand
-        && let Err(error) = files.add_brand(directory, brand)
-    {
-        return broken(directory, &[error.to_string()], &[]);
+    if let Err(error) = files.add_brand(directory, brand) {
+        return fail(error.to_string());
     }
 
     // A template is validated against sample data, so this is required rather
     // than optional: without it, "it compiles" is the only guarantee.
-    let path = fixture.map_or_else(|| directory.join(REQUEST), Path::to_path_buf);
+    let path = fixture.map_or_else(
+        || directory.join(entrypoint).with_file_name(REQUEST),
+        Path::to_path_buf,
+    );
 
     let request: serde_json::Value = match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
             Ok(value) => value,
-            Err(error) => {
-                return broken(directory, &[format!("{}: {error}", path.display())], &[]);
-            }
+            Err(error) => return fail(format!("`{}`: {error}", path.display())),
         },
-        Err(error) => {
-            return broken(directory, &[format!("{}: {error}", path.display())], &[]);
-        }
+        Err(error) => return fail(format!("`{}`: {error}", path.display())),
     };
 
     let data = request.get("data").cloned();
-
-    let files_count = files.content.len();
-    let files_hash = files.hash();
 
     // A fixed timestamp: a template that only renders with a live one is a
     // defect, and this is where it surfaces. Only the page is checked here --
@@ -314,7 +316,7 @@ fn check(
             println!(
                 "{}  {} {} ({} files, {} bytes, {} warnings)",
                 styles::ok("PASSED"),
-                directory.display(),
+                name.display(),
                 &files_hash.to_string()[..12],
                 files_count,
                 document.pdf.len(),
@@ -323,8 +325,8 @@ fn check(
 
             ExitCode::SUCCESS
         }
-        Err(CompileError::Template { errors, warnings }) => broken(directory, &errors, &warnings),
-        Err(error) => broken(directory, &[error.to_string()], &[]),
+        Err(CompileError::Template { errors, warnings }) => broken(name, &errors, &warnings),
+        Err(error) => fail(error.to_string()),
     }
 }
 
@@ -338,7 +340,7 @@ fn hash(directory: &Path, entrypoint: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    match Files::read_dir(directory, entrypoint) {
+    match Files::read_template(directory, entrypoint) {
         Ok(files) => {
             println!("{}", files.hash());
             ExitCode::SUCCESS
@@ -374,7 +376,7 @@ pub(crate) fn broken(directory: &Path, errors: &[String], warnings: &[String]) -
 /// Uploads a bundle. The server renders the example request and assigns the
 /// version.
 ///
-/// Nothing is compiled here: the server's test is the real render, and a
+/// Nothing is compiled here: the server's validation is the real render, and a
 /// rejection there comes back as diagnostics, not as a mystery. Sending first
 /// and asking later is the cheaper order for the caller.
 fn publish(
@@ -393,16 +395,15 @@ fn publish(
         );
     };
 
-    let files = match Files::read_dir(directory, entrypoint) {
+    let files = match Files::read_template(directory, entrypoint) {
         Ok(files) => files,
         Err(error) => return broken(directory, &[error.to_string()], &[]),
     };
 
-    if let Err(error) = files.validate() {
-        return broken(directory, &[error.to_string()], &[]);
-    }
-
-    let path = fixture.map_or_else(|| directory.join(REQUEST), Path::to_path_buf);
+    let path = fixture.map_or_else(
+        || directory.join(entrypoint).with_file_name(REQUEST),
+        Path::to_path_buf,
+    );
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -569,8 +570,8 @@ pub(crate) enum Starter {
 
 pub(crate) type StarterFile = (&'static str, &'static [u8]);
 
-/// Bundles one built-in template. Paths are relative to the template
-/// directory and are written verbatim.
+/// Bundles one built-in template. Paths are relative to the template directory.
+/// `template.json` is missing, because `init` generates it.
 ///
 /// The literal `__data/request.json` duplicates [`REQUEST`] because `concat!`
 /// only takes literals. The test below pins them together.
@@ -586,15 +587,15 @@ macro_rules! starter {
     };
 }
 
-const MINIMAL: &[StarterFile] = starter!("minimal", "main.typ", "__data/request.json");
+const MINIMAL: &[StarterFile] = starter!("minimal", "__data/request.json", "main.typ");
 
 const INVOICE: &[StarterFile] = starter!(
     "invoice",
-    "main.typ",
-    "brand.typ",
     "__data/request.json",
+    "brand.typ",
     "de.json",
     "en.json",
+    "main.typ",
 );
 
 impl Starter {
@@ -607,7 +608,7 @@ impl Starter {
 }
 
 /// Writes built-in files and lists them.
-pub(crate) fn write_files(directory: &Path, files: &[StarterFile]) -> ExitCode {
+pub(crate) fn write_files(directory: &Path, files: &[(&str, impl AsRef<[u8]>)]) -> ExitCode {
     // One call, not a check followed by a create: the gap between the two is a
     // race, and this reports the same cases the check would have.
     if let Err(error) = std::fs::create_dir_all(directory) {
@@ -640,12 +641,10 @@ pub(crate) fn write_files(directory: &Path, files: &[StarterFile]) -> ExitCode {
 }
 
 fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>) -> ExitCode {
-    let is_invoice = matches!(template, Starter::Invoice);
-
-    if is_invoice && compile && brand.is_none() {
+    if matches!(template, Starter::Invoice) && brand.is_none() {
         eprintln!(
-            "error: the invoice template needs a brand to compile: create one with \
-             `document brand init ./brand` and add `--brand ./brand`"
+            "error: the invoice template needs a brand: add `--brand <directory>`, \
+             for example `--brand ./documents/brand`"
         );
         return ExitCode::FAILURE;
     }
@@ -658,7 +657,39 @@ fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>
         return ExitCode::FAILURE;
     }
 
-    if write_files(directory, template.files()) != ExitCode::SUCCESS {
+    let mut files: Vec<(&str, Vec<u8>)> = template
+        .files()
+        .iter()
+        .map(|(name, content)| (*name, content.to_vec()))
+        .collect();
+
+    if let Some(brand) = brand {
+        let path = match brand_from(directory, brand) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        // JSON and Typst escape a quote and a backslash in the same way.
+        let path = serde_json::Value::from(path).to_string();
+        // Without the closing quote, because the sources name files in the brand.
+        let start = &path[..path.len() - 1];
+
+        for (_, content) in &mut files {
+            *content = String::from_utf8_lossy(content)
+                .replace("\"../../brand", start)
+                .into_bytes();
+        }
+
+        files.push((
+            TEMPLATE,
+            format!("{{\n  \"brand\": {path}\n}}\n").into_bytes(),
+        ));
+    }
+
+    if write_files(directory, &files) != ExitCode::SUCCESS {
         return ExitCode::FAILURE;
     }
 
@@ -670,53 +701,36 @@ fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>
         .and_then(|name| name.to_str())
         .unwrap_or("template");
 
+    let main = directory.join("main.typ");
+
     if compile {
         println!();
 
-        let entrypoint = directory.join("main.typ");
         let output = directory.join(format!("{name}.pdf"));
 
-        if crate::cli::compile::run(entrypoint, Some(output), brand) != ExitCode::SUCCESS {
+        if crate::cli::compile::run(main.clone(), Some(output), None) != ExitCode::SUCCESS {
             return ExitCode::FAILURE;
         }
     }
 
-    // The steps are meant to be pasted into a shell, so a path with a space
-    // or another special character is quoted.
-    let quote = |argument: &str| {
-        let is_plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
-
-        if argument.chars().all(is_plain) {
-            argument.to_owned()
-        } else {
-            format!("'{}'", argument.replace('\'', r"'\''"))
-        }
-    };
-    let quote_path = |path: &Path| quote(&path.display().to_string());
-
-    let own_brand = directory.join("brand");
-    let main = quote_path(&directory.join("main.typ"));
-    let directory = quote_path(directory);
-    let name = quote(name);
-
     println!("\nnext:");
 
-    match brand.map(quote_path) {
-        Some(brand) if !own_brand.exists() => {
-            println!("  document template check {directory} --brand {brand}");
-            println!("  document compile {main} --brand {brand}");
-            println!("  document brand publish acme {brand}");
-            println!("  document template publish {name} {directory} --brand acme@1");
-        }
-        _ => {
-            if is_invoice && !own_brand.exists() {
-                println!("  document brand init {}", quote_path(&own_brand));
-            }
+    if let Some(brand) = brand
+        && !brand.exists()
+    {
+        println!("  document brand init {}", brand.display());
+    }
 
-            println!("  document template check {directory}");
-            println!("  document compile {main}");
-            println!("  document template publish {name} {directory}");
-        }
+    println!("  document template check {}", directory.display());
+    println!("  document compile {}", main.display());
+
+    let publish = format!("document template publish {name} {}", directory.display());
+
+    if let Some(brand) = brand {
+        println!("  document brand publish acme {}", brand.display());
+        println!("  {publish} --brand acme@1");
+    } else {
+        println!("  {publish}");
     }
 
     ExitCode::SUCCESS

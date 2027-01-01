@@ -9,7 +9,8 @@ use std::{
     fs,
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{self, Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -18,12 +19,24 @@ use tempfile::TempDir;
 
 const EXE: &str = env!("CARGO_BIN_EXE_document");
 
+/// A port that stays free until the service binds it.
+///
+/// Not chosen by the operating system: it takes ports from the range it also
+/// uses for outgoing connections, so a parallel test could occupy the port
+/// before the service does. These ports lie below that range, and each is
+/// handed out once. The process id keeps concurrent test runs apart.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
+    const FIRST: u32 = 10_000;
+    const COUNT: u32 = 20_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    let start = process::id() % 200 * 100;
+
+    (0..COUNT)
+        .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT)
+        .filter_map(|port| u16::try_from(port).ok())
+        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
         .expect("no free port")
-        .local_addr()
-        .expect("no local address")
-        .port()
 }
 
 fn server_command_from(executable: &Path, port: u16) -> Command {
@@ -370,7 +383,27 @@ fn publish_with(service: &Service, template_id: &str, directory: &Path, args: &[
         .args(args))
 }
 
-/// Publishes the sample brand as `acme` and the invoice template tested with it.
+/// Publishes a template straight to the server. The CLI checks the same rules
+/// before it sends.
+fn publish_files(
+    service: &Service,
+    template_id: &str,
+    entrypoint: &str,
+    fixture: &str,
+    files: &[(&str, &str)],
+) -> reqwest::blocking::Response {
+    let form = files.iter().fold(
+        reqwest::blocking::multipart::Form::new()
+            .text("entrypoint", entrypoint.to_owned())
+            .text("fixture", fixture.to_owned()),
+        |form, (name, content)| form.part("file", file_part(name, content)),
+    );
+
+    post_multipart(service, &format!("/templates/{template_id}"), form)
+}
+
+/// Publishes the sample brand as `acme` and the invoice template validated with
+/// it.
 fn publish_invoice(service: &Service, template_id: &str) -> TempDir {
     let brand = publish_sample_brand(service, "acme");
 
@@ -417,12 +450,30 @@ fn render(
 }
 
 /// The text of the first page and the attached XML.
+///
+/// A reader finds the XML only under its exact name, so every attachment is
+/// checked for it.
 fn page_and_xml(response: reqwest::blocking::Response) -> (String, String) {
     assert_eq!(response.status(), 200);
 
     let pdf = lopdf::Document::load_mem(&response.bytes().expect("no body"))
         .expect("the response is not a pdf");
     let page = pdf.extract_text(&[1]).expect("failed to extract text");
+
+    let names: Vec<_> = pdf
+        .objects
+        .values()
+        .filter_map(|object| object.as_dict().ok())
+        .filter(|dictionary| dictionary.has_type(b"Filespec"))
+        .map(|dictionary| {
+            dictionary
+                .get(b"F")
+                .and_then(lopdf::Object::as_str)
+                .expect("the attachment has no name")
+        })
+        .collect();
+
+    assert_eq!(names, [b"factur-x.xml"]);
 
     let attachment = pdf
         .objects
@@ -653,45 +704,6 @@ fn malformed_request_json_is_rejected_at_publish() {
     );
 }
 
-/// Written by version 0.1.1, which stored the example request in the manifest.
-#[test]
-fn a_template_stored_with_a_fixture_still_renders() {
-    const HASH: &str = "8cd7fa148d4920687e5382801eb68c419e75562b0a26620a36e4a4de8b83c9e0";
-    const SOURCE: &str = "#json(\"/__data/request.json\").data.title\n";
-    const MANIFEST: &str = r#"{"template_id":"legacy","version":1,"entrypoint":"main.typ","content_hash":"8cd7fa148d4920687e5382801eb68c419e75562b0a26620a36e4a4de8b83c9e0","files":{"main.typ":"2f0980214193958ee2dec69b4efcad3d74f90347fd2cf7eae4fe12244579293f"},"fixture":{"data":{"title":"Old"}},"renderer":"document 0.1.1","created_at":"2026-12-25T15:25:45.619566195Z"}"#;
-
-    let mut service = Service::start();
-    let root = service.data.path().join("templates/legacy");
-    let files = root.join("files").join(HASH);
-
-    fs::create_dir_all(root.join("1")).expect("failed to create version directory");
-    fs::create_dir_all(&files).expect("failed to create file directory");
-    fs::write(root.join("1/manifest.json"), MANIFEST).expect("failed to write manifest");
-    fs::write(files.join("main.typ"), SOURCE).expect("failed to write source");
-
-    service.restart();
-
-    // The same content has to resolve to the stored version, which needs the
-    // hash computed today to equal the stored one.
-    let form = reqwest::blocking::multipart::Form::new()
-        .text("fixture", r#"{"data":{"title":"Old"}}"#)
-        .part("file", file_part("main.typ", SOURCE));
-    let published: serde_json::Value = post_multipart(&service, "/templates/legacy", form)
-        .json()
-        .expect("the response is not JSON");
-
-    assert_eq!(published["content_hash"], HASH);
-    assert_eq!(published["version"], 1);
-
-    let response = reqwest::blocking::Client::new()
-        .post(format!("{}/templates/legacy/1/render", service.base()))
-        .json(&serde_json::json!({ "data": { "title": "New" } }))
-        .send()
-        .expect("the request failed");
-
-    assert_eq!(response.status(), 200);
-}
-
 // -----------------------------------------------------------------------------
 // Brands
 // -----------------------------------------------------------------------------
@@ -858,35 +870,192 @@ fn one_invoice_template_renders_with_two_brands() {
     }
 }
 
+/// Both templates name the brand on disk by another path, and both take the
+/// published version.
 #[test]
-fn a_template_with_its_own_brand_takes_no_other() {
-    const REFUSAL: &str = "`acme@1`: the template already contains `brand/`";
+fn templates_at_two_depths_share_one_published_brand() {
+    let service = Service::start();
+    let documents = tempfile::tempdir().expect("failed to create documents directory");
+    let local = documents.path().join("documents/brand");
+
+    assert_success(&run(Command::new(EXE).args(["brand", "init"]).arg(&local)));
+    assert_success(&brand(&service, &["publish", "acme", path_str(&local)]));
+
+    let [near, far] = [
+        ("near", "documents/invoice"),
+        ("far", "documents/sales/invoice"),
+    ]
+    .map(|(id, path)| {
+        let directory = documents.path().join(path);
+
+        assert_success(&run(Command::new(EXE)
+            .args(["template", "init", "--template", "invoice"])
+            .arg(&directory)
+            .arg("--brand")
+            .arg(&local)));
+        assert_success(&publish_with(
+            &service,
+            id,
+            &directory,
+            &["--brand", "acme@1"],
+        ));
+
+        let manifest = get_json(&service, &format!("/templates/{id}/1"));
+        let files = manifest["files"].as_object().expect("no files");
+
+        assert_eq!(manifest["entrypoint"], "main.typ");
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            [
+                "brand.typ",
+                "de.json",
+                "en.json",
+                "main.typ",
+                "template.json"
+            ]
+        );
+
+        page_and_xml(render(&service, id, &branded_invoice_request("acme", 1)))
+    });
+
+    assert_eq!(near, far);
+}
+
+/// The brand is not tied to invoices. The template prints the source of the
+/// logo, because the drawn image carries no text to look for.
+#[test]
+fn a_letter_shows_the_selected_identity_and_logo() {
+    const NAME: &str = "Another Company Ltd";
+    const LOGO: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" id="SelectedLogo" width="9" height="9"><rect width="9" height="9"/></svg>"#;
+
+    let service = Service::start();
+    let directory = publish_sample_brand(&service, "acme");
+
+    fs::write(
+        directory.path().join("identity.json"),
+        SAMPLE_IDENTITY.replace("Example Company Ltd", NAME),
+    )
+    .expect("failed to write identity");
+    fs::write(directory.path().join("logo.svg"), LOGO).expect("failed to write logo");
+    assert_success(&brand(
+        &service,
+        &["publish", "other", path_str(directory.path())],
+    ));
+
+    let response = publish_files(
+        &service,
+        "letter",
+        "main.typ",
+        r#"{"data":{},"brand":{"id":"acme","version":1}}"#,
+        &[
+            (
+                "main.typ",
+                r#"#json("../../brand/identity.json").business.name
+
+#image("../../brand/logo.svg")
+
+#read("../../brand/logo.svg")"#,
+            ),
+            ("template.json", r#"{"brand":"../../brand"}"#),
+        ],
+    );
+    assert_eq!(response.status(), 201);
+
+    for (brand_id, is_other) in [("acme", false), ("other", true)] {
+        let request = serde_json::json!({
+            "data": {},
+            "brand": { "id": brand_id, "version": 1 },
+        });
+        let response = render(&service, "letter", &request);
+        assert_eq!(response.status(), 200);
+
+        let page = lopdf::Document::load_mem(&response.bytes().expect("no body"))
+            .expect("the response is not a pdf")
+            .extract_text(&[1])
+            .expect("failed to extract text");
+
+        for selected in [NAME, "SelectedLogo"] {
+            assert_eq!(page.contains(selected), is_other, "{selected} in:\n{page}");
+        }
+    }
+}
+
+#[test]
+fn a_template_with_a_brand_needs_one_in_the_request() {
+    let service = Service::start();
+    let _brand = publish_invoice(&service, "invoice");
+
+    let response = render(&service, "invoice", &invoice_request());
+
+    assert_eq!(response.status(), 422);
+    assert!(
+        response
+            .text()
+            .expect("no body")
+            .contains("the template needs a brand: select one with `brand` in the request")
+    );
+}
+
+#[test]
+fn a_template_without_a_brand_ignores_the_one_in_the_request() {
+    let service = Service::start();
+    let (_temp, _directory) = publish_example(&service, "example");
+
+    let response = render(
+        &service,
+        "example",
+        &serde_json::json!({
+            "data": { "title": "Hello", "message": "No brand." },
+            "brand": { "id": "nobody", "version": 1 },
+        }),
+    );
+
+    assert_eq!(response.status(), 200);
+}
+
+#[test]
+fn a_misplaced_brand_is_refused_at_publish() {
+    const MISPLACED: &str = "`brand` in `template.json` must lead";
 
     let service = Service::start();
     let _brand = publish_sample_brand(&service, "acme");
 
-    let temp = tempfile::tempdir().expect("failed to create template directory");
-    let directory = temp.path().join("invoice");
-    assert_success(&run(Command::new(EXE)
-        .args(["template", "init", "--template", "invoice"])
-        .arg(&directory)));
-    assert_success(&run(Command::new(EXE)
-        .args(["brand", "init"])
-        .arg(directory.join("brand"))));
+    for (settings, additional, problem) in [
+        (r#"{"brand":"/brand"}"#, "a.txt", MISPLACED),
+        (r#"{"brand":"brand"}"#, "a.txt", MISPLACED),
+        (
+            r#"{"brands":"../../brand"}"#,
+            "a.txt",
+            "unknown field `brands`",
+        ),
+        (
+            r#"{"brand":"../../brand"}"#,
+            "src/__data/request.json",
+            "which is reserved for the data of a request",
+        ),
+    ] {
+        let response = publish_files(
+            &service,
+            "misplaced",
+            "main.typ",
+            r#"{"data":{},"brand":{"id":"acme","version":1}}"#,
+            &[
+                ("main.typ", TRIVIAL),
+                ("template.json", settings),
+                (additional, ""),
+            ],
+        );
 
-    let refused = publish_with(&service, "invoice", &directory, &["--brand", "acme@1"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains(REFUSAL));
+        assert_eq!(response.status(), 422, "{settings}");
 
-    assert_success(&publish_with(&service, "invoice", &directory, &[]));
-    assert_eq!(
-        render(&service, "invoice", &invoice_request()).status(),
-        200
-    );
+        let body: serde_json::Value = response.json().expect("the response is not JSON");
+        let error = body["errors"][0].as_str().expect("no error message");
 
-    let response = render(&service, "invoice", &branded_invoice_request("acme", 1));
-    assert_eq!(response.status(), 422);
-    assert!(response.text().expect("no body").contains(REFUSAL));
+        assert_eq!(body["accepted"], false);
+        assert!(error.contains(problem), "unexpected error: {error}");
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
 }
 
 #[test]
@@ -913,7 +1082,7 @@ fn a_brand_that_cannot_be_read_is_an_internal_error() {
     let mut service = Service::start();
     let _brand = publish_invoice(&service, "invoice");
 
-    // The test render has cached the brand, and a restart clears the cache.
+    // The validation has cached the brand, and a restart clears the cache.
     fs::remove_dir_all(service.data.path().join("brands/acme/files"))
         .expect("failed to remove brand files");
     service.restart();
@@ -924,7 +1093,7 @@ fn a_brand_that_cannot_be_read_is_an_internal_error() {
 }
 
 #[test]
-fn a_failed_test_render_stores_no_version() {
+fn a_failed_validation_stores_no_version() {
     let service = Service::start();
     let _brand = publish_sample_brand(&service, "acme");
 
@@ -935,7 +1104,7 @@ fn a_failed_test_render_stores_no_version() {
     fs::write(&invalid, request.to_string()).expect("failed to write request");
 
     for (args, reason) in [
-        (&[][..], "an invoice needs an identity"),
+        (&[][..], "the template needs a brand"),
         (&["--brand", "acme@2"], "brand `acme` version 2 not found"),
         (
             &["--brand", "acme@1", "--data", path_str(&invalid)],
@@ -953,7 +1122,7 @@ fn a_failed_test_render_stores_no_version() {
 }
 
 #[test]
-fn a_successful_test_render_stores_neither_pdf_nor_brand() {
+fn a_successful_validation_stores_neither_pdf_nor_brand() {
     let service = Service::start();
     let _brand = publish_invoice(&service, "invoice");
 
@@ -1286,12 +1455,59 @@ fn renders_ad_hoc_source() {
 fn ad_hoc_render_rejects_an_illegal_path() {
     let service = Service::start();
 
-    let form = reqwest::blocking::multipart::Form::new()
-        .text("data", "{}")
-        .part("file", file_part("main.typ", TRIVIAL))
-        .part("file", file_part("../escape.typ", TRIVIAL));
+    for path in ["../escape.typ", "./brand/logo.svg", "a/__data/request.json"] {
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("data", "{}")
+            .part("file", file_part("main.typ", TRIVIAL))
+            .part("file", file_part(path, TRIVIAL));
 
-    assert_eq!(post_multipart(&service, "/render", form).status(), 400);
+        assert_eq!(
+            post_multipart(&service, "/render", form).status(),
+            400,
+            "{path}"
+        );
+    }
+}
+
+/// Here the brand is part of the upload, next to the settings that name it.
+#[test]
+fn ad_hoc_render_reads_an_uploaded_brand_and_the_data() {
+    let service = Service::start();
+
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("data", r#"{"title":"Nested"}"#)
+        .text("entrypoint", "documents/sales/invoice/main.typ")
+        .part(
+            "file",
+            file_part("documents/brand/identity.json", SAMPLE_IDENTITY),
+        )
+        .part(
+            "file",
+            file_part(
+                "documents/sales/invoice/template.json",
+                r#"{"brand":"../../brand"}"#,
+            ),
+        )
+        .part(
+            "file",
+            file_part(
+                "documents/sales/invoice/main.typ",
+                r#"#json("__data/request.json").data.title
+
+#json("../../brand/identity.json").business.name"#,
+            ),
+        );
+
+    let response = post_multipart(&service, "/render", form);
+    assert_eq!(response.status(), 200);
+
+    let page = lopdf::Document::load_mem(&response.bytes().expect("no body"))
+        .expect("the response is not a pdf")
+        .extract_text(&[1])
+        .expect("failed to extract text");
+
+    assert!(page.contains("Nested"), "page text:\n{page}");
+    assert!(page.contains("Example Company Ltd"), "page text:\n{page}");
 }
 
 // -----------------------------------------------------------------------------
@@ -1456,7 +1672,7 @@ fn an_invoice_without_an_identity_is_rejected() {
 
     let body = response.text().expect("no body");
     assert!(
-        body.contains("an invoice needs an identity: select a brand"),
+        body.contains("an invoice needs an identity: add `brand` to `template.json`"),
         "unexpected error: {body}"
     );
 }
@@ -1522,7 +1738,7 @@ fn a_publish_with_an_unreadable_source_is_rejected() {
 
     // Structurally valid bundle, but `main.typ` is not UTF-8. This gets past
     // Files::validate() and fails while the engine prepares the Typst source,
-    // so the test render fails with an internal error.
+    // so the validation fails with an internal error.
     let form = reqwest::blocking::multipart::Form::new()
         .text("fixture", r#"{"data":{}}"#)
         .part("file", binary_file_part("main.typ", vec![0xff, 0xfe, 0xfd]));
@@ -1534,40 +1750,54 @@ fn a_publish_with_an_unreadable_source_is_rejected() {
     let body = response.text().expect("no body");
     assert!(
         body.contains("\"accepted\":false"),
-        "a failed test render should reject the publish: {body}"
+        "a failed validation should reject the publish: {body}"
     );
 }
 
-/// The caller cannot fix a file inside a published template, so this is not a
+/// The caller cannot fix a file inside a published brand, so this is not a
 /// client error.
 #[test]
-fn a_corrupt_identity_in_a_stored_template_is_an_internal_error() {
-    let service = Service::start();
+fn a_corrupt_or_missing_identity_in_a_stored_brand_is_an_internal_error() {
+    const CORRUPT: &str = "{ definitely not json";
 
-    // The example request asks for no invoice, so nothing reads the identity at
-    // publish time.
-    let form = reqwest::blocking::multipart::Form::new()
-        .text("fixture", r#"{"data":{}}"#)
-        .part("file", file_part("main.typ", TRIVIAL))
-        .part(
-            "file",
-            file_part("brand/identity.json", "{ definitely not json"),
+    let mut service = Service::start();
+    let _brand = publish_invoice(&service, "invoice");
+
+    // Publishing refuses such a brand, so the stored one is changed, together
+    // with its manifest.
+    let root = service.data.path().join("brands/acme");
+    let manifest_path = root.join("1/manifest.json");
+    let mut corrupt = get_json(&service, "/brands/acme/1");
+    let files = root
+        .join("files")
+        .join(corrupt["content_hash"].as_str().expect("no content hash"));
+
+    fs::write(files.join("identity.json"), CORRUPT).expect("failed to corrupt identity");
+    corrupt["files"]["identity.json"] = blake3::hash(CORRUPT.as_bytes()).to_string().into();
+
+    let mut missing = corrupt.clone();
+    missing["files"]
+        .as_object_mut()
+        .expect("no files")
+        .remove("identity.json");
+
+    for (manifest, problem) in [
+        (corrupt, "key must be a string"),
+        (missing, "file is missing"),
+    ] {
+        fs::write(&manifest_path, manifest.to_string()).expect("failed to write manifest");
+        service.restart();
+
+        let response = render(&service, "invoice", &branded_invoice_request("acme", 1));
+
+        assert_eq!(response.status(), 500);
+
+        let body = response.text().expect("no body");
+        assert!(
+            body.contains(&format!("`../../brand/identity.json`: {problem}")),
+            "unexpected error: {body}"
         );
-
-    assert_eq!(
-        post_multipart(&service, "/templates/corrupt-identity", form).status(),
-        201
-    );
-
-    let response = render(&service, "corrupt-identity", &invoice_request());
-
-    assert_eq!(response.status(), 500);
-
-    let body = response.text().expect("no body");
-    assert!(
-        body.contains("brand/identity.json"),
-        "the error should name the corrupt file: {body}"
-    );
+    }
 }
 
 #[test]

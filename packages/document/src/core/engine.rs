@@ -25,7 +25,10 @@ use typst::{
 use typst_layout::PagedDocument;
 use typst_pdf::{PdfOptions, PdfStandard, PdfStandards, Timestamp};
 
-use crate::core::files::{Files, INTERNAL_PREFIX};
+use crate::core::{
+    brand::{IDENTITY, LOGO, TEMPLATE},
+    files::{Files, REQUEST},
+};
 
 /// Identifies the build that produced a document.
 ///
@@ -71,14 +74,15 @@ static FONTS: LazyLock<Fonts> = LazyLock::new(|| {
     }
 });
 
-const REQUEST_PATH: &str = "__data/request.json";
-const XML_PATH: &str = "__data/factur-x.xml";
+/// The generated XML, which the host injects beside the request.
+const XML: &str = "__data/factur-x.xml";
 
-static REQUEST_FILE: LazyLock<FileId> =
-    LazyLock::new(|| file_id(REQUEST_PATH).expect("internal request path must be valid"));
-
-static XML_FILE: LazyLock<FileId> =
-    LazyLock::new(|| file_id(XML_PATH).expect("internal xml path must be valid"));
+/// The path under which a template attaches the XML.
+///
+/// Typst names an attachment by its path from the root. A reader looks for
+/// exactly `factur-x.xml`, so the path has to lead to the root, however deep the
+/// template lies.
+const ATTACHMENT: &str = "/factur-x.xml";
 
 // ---------------------------------------------------------------------------
 // Options
@@ -168,23 +172,23 @@ pub enum CompileError {
 /// template bundle. An [`Engine`] keeps the most recently used preparation so
 /// repeated renders of the same template do not rebuild it for every job.
 struct Template {
+    /// The template directory, see [`template_directory`].
+    directory: VirtualPath,
     main: FileId,
+    request: FileId,
+    xml: FileId,
     sources: HashMap<FileId, Source>,
     binaries: HashMap<FileId, Bytes>,
 }
 
 impl Template {
     fn new(files: &Files) -> Result<Self, CompileError> {
+        let directory = template_directory(files)?;
         let mut sources = HashMap::new();
         let mut binaries = HashMap::new();
 
         for (path, bytes) in &files.content {
-            if path.trim_start_matches('/').starts_with(INTERNAL_PREFIX) {
-                return Err(CompileError::Files(format!(
-                    "`{path}` uses reserved internal path `{INTERNAL_PREFIX}`"
-                )));
-            }
-            let id = file_id(path)?;
+            let id = file_id(&directory, path)?;
 
             if std::path::Path::new(path)
                 .extension()
@@ -199,7 +203,7 @@ impl Template {
             }
         }
 
-        let main = file_id(&files.entrypoint)?;
+        let main = file_id(&directory, &files.entrypoint)?;
 
         if !sources.contains_key(&main) {
             return Err(CompileError::Files(format!(
@@ -210,9 +214,16 @@ impl Template {
 
         Ok(Self {
             main,
+            request: file_id(&directory, &files.beside_entrypoint(REQUEST))?,
+            xml: file_id(&directory, &files.beside_entrypoint(XML))?,
+            directory,
             sources,
             binaries,
         })
+    }
+
+    fn not_found(&self, id: FileId) -> FileError {
+        FileError::NotFound(id.vpath().relative_from(&self.directory).as_str().into())
     }
 }
 
@@ -220,6 +231,8 @@ impl Template {
 struct Request<'a> {
     data: Option<&'a serde_json::Value>,
     has_xml: bool,
+    /// Always [`ATTACHMENT`].
+    attachment: &'a str,
 }
 
 /// One Typst compilation.
@@ -253,19 +266,16 @@ impl typst::World for Compilation<'_> {
             .sources
             .get(&id)
             .cloned()
-            .ok_or_else(|| FileError::NotFound(id.vpath().get_without_slash().into()))
+            .ok_or_else(|| self.template.not_found(id))
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        if id == *REQUEST_FILE {
+        if id == self.template.request {
             return Ok(self.request.clone());
         }
 
-        if id == *XML_FILE {
-            return self
-                .xml
-                .clone()
-                .ok_or_else(|| FileError::NotFound(id.vpath().get_without_slash().into()));
+        if id == self.template.xml {
+            return self.xml.clone().ok_or_else(|| self.template.not_found(id));
         }
 
         if let Some(bytes) = self.template.binaries.get(&id) {
@@ -276,7 +286,7 @@ impl typst::World for Compilation<'_> {
             .sources
             .get(&id)
             .map(|source| Bytes::from_string(source.text().to_owned()))
-            .ok_or_else(|| FileError::NotFound(id.vpath().get_without_slash().into()))
+            .ok_or_else(|| self.template.not_found(id))
     }
 
     fn font(&self, index: usize) -> Option<Font> {
@@ -351,6 +361,7 @@ impl Engine {
             serde_json::to_vec(&Request {
                 data,
                 has_xml: xml.is_some(),
+                attachment: ATTACHMENT,
             })
             .expect("a json value serializes"),
         );
@@ -370,8 +381,18 @@ impl Engine {
         let document = match compiled.output {
             Ok(document) => document,
             Err(errors) => {
+                let mut errors = messages(&errors);
+
+                let names_brand_file = errors
+                    .iter()
+                    .any(|error| error.contains(IDENTITY) || error.contains(LOGO));
+
+                if names_brand_file && matches!(files.declared_brand(), Ok(None)) {
+                    errors.push(format!("to read a brand, add `brand` to `{TEMPLATE}`"));
+                }
+
                 return Err(CompileError::Template {
-                    errors: messages(&errors),
+                    errors,
                     warnings: messages(&compiled.warnings),
                 });
             }
@@ -427,12 +448,39 @@ fn today(options: &RenderOptions) -> Option<Datetime> {
     Datetime::from_ymd(moment.year(), u8::from(moment.month()), moment.day())
 }
 
-/// Turns a bundle path into the identifier Typst uses internally.
+/// The template directory in the layout that Typst sees.
+///
+/// The files of a brand lead out of the template, such as `../../brand/logo.svg`.
+/// Typst has nothing above its root, so the template lies as many levels below
+/// it, and the brand directly in it. Without a brand, the two are the same.
+fn template_directory(files: &Files) -> Result<VirtualPath, CompileError> {
+    let brand = files.content.keys().find(|path| path.starts_with("../"));
+
+    let directory = brand.map_or_else(String::new, |path| {
+        let brand = path.trim_start_matches("../");
+        let levels = (path.len() - brand.len()) / "../".len();
+
+        // Any name will do, except that of the brand.
+        let name = if brand.starts_with("template/") {
+            "document/"
+        } else {
+            "template/"
+        };
+
+        name.repeat(levels)
+    });
+
+    VirtualPath::new(directory).map_err(|error| CompileError::Files(error.to_string()))
+}
+
+/// Turns a path relative to `directory` into the identifier Typst uses
+/// internally.
 ///
 /// Everything sits in the project root: there are no packages, because there is
 /// no package resolver -- which is the sandbox.
-fn file_id(path: &str) -> Result<FileId, CompileError> {
-    let vpath = VirtualPath::new(path)
+fn file_id(directory: &VirtualPath, path: &str) -> Result<FileId, CompileError> {
+    let vpath = directory
+        .join(path)
         .map_err(|error| CompileError::Files(format!("`{path}`: {error}")))?;
 
     Ok(RootedPath::new(VirtualRoot::Project, vpath).intern())
@@ -527,6 +575,30 @@ mod tests {
         assert!(failure(&files).contains("Template"));
     }
 
+    /// A template that names its brand gets the plain error, because the hint
+    /// would not help.
+    #[test]
+    fn hints_at_the_settings_only_without_a_brand() {
+        const HINT: &str = "to read a brand, add `brand` to `template.json`";
+
+        for name in [IDENTITY, LOGO] {
+            let source = format!(r#"#read("../brand/{name}")"#);
+            let mut files = files("main.typ", &[("main.typ", &source)]);
+
+            assert!(failure(&files).contains(HINT));
+
+            files
+                .content
+                .insert(TEMPLATE.to_owned(), br#"{"brand":"../brand"}"#.to_vec());
+
+            assert!(!failure(&files).contains(HINT));
+        }
+
+        let other = files("main.typ", &[("main.typ", r#"#read("gone.png")"#)]);
+
+        assert!(!failure(&other).contains(HINT));
+    }
+
     /// A template that expects an attachment, rendered without one.
     #[test]
     fn reports_a_missing_attachment() {
@@ -549,6 +621,63 @@ mod tests {
         Engine::new()
             .render(&files, None, Some("<invoice/>"), &RenderOptions::default())
             .expect("attachment is available to the template");
+    }
+
+    /// A reader finds the XML only under this exact name. The data lies beside
+    /// the entrypoint, not in the template directory.
+    #[test]
+    fn names_the_attachment_factur_x_at_every_depth() {
+        const SOURCE: &str = r#"#pdf.attach(
+  json("__data/request.json").attachment,
+  read("__data/factur-x.xml", encoding: none),
+)"#;
+
+        for brand in [
+            "brand/logo.svg",
+            "../brand/logo.svg",
+            "../../brand/logo.svg",
+        ] {
+            let files = files("src/main.typ", &[("src/main.typ", SOURCE), (brand, "")]);
+
+            let document = Engine::new()
+                .render(&files, None, Some("<invoice/>"), &RenderOptions::default())
+                .expect("render");
+
+            let pdf = lopdf::Document::load_mem(&document.pdf).expect("load pdf");
+            let names: Vec<_> = pdf
+                .objects
+                .values()
+                .filter_map(|object| object.as_dict().ok())
+                .filter(|dictionary| dictionary.has_type(b"Filespec"))
+                .map(|dictionary| {
+                    dictionary
+                        .get(b"F")
+                        .and_then(lopdf::Object::as_str)
+                        .expect("the attachment has no name")
+                })
+                .collect();
+
+            assert_eq!(names, [b"factur-x.xml"], "{brand}");
+        }
+    }
+
+    /// The layout has its own directory names, also for a brand with one of them.
+    #[test]
+    fn names_a_missing_file_relative_to_the_template() {
+        for brand in ["../brand", "../../brand", "../../template"] {
+            let logo = format!("{brand}/logo.svg");
+
+            for path in ["gone.png", "../gone.png"] {
+                let source = format!(r#"#read("{logo}") #read("{path}")"#);
+                let files = files("main.typ", &[("main.typ", &source), (&logo, "logo")]);
+
+                let failure = failure(&files);
+                assert!(
+                    failure.contains(&format!("at {path})")),
+                    "{brand}: {failure}"
+                );
+            }
+        }
     }
 
     /// A source file read as bytes rather than imported.
@@ -620,19 +749,10 @@ mod tests {
 
     #[test]
     fn rejects_a_path_typst_cannot_represent() {
-        let error = file_id("../escape.typ").expect_err("a path must stay inside the project");
+        let error = file_id(&VirtualPath::new("").expect("the root"), "../escape.typ")
+            .expect_err("a path must stay inside the project");
+
         assert!(error.to_string().starts_with("files is unusable:"));
-    }
-
-    /// A bundle may not shadow the paths the engine injects.
-    #[test]
-    fn rejects_a_reserved_internal_path() {
-        let files = files(
-            "main.typ",
-            &[("main.typ", "ok"), ("__data/request.json", "{}")],
-        );
-
-        assert!(failure(&files).contains("reserved internal path"));
     }
 
     #[test]
@@ -688,9 +808,12 @@ mod tests {
 
     #[test]
     fn rejects_a_bundle_path_typst_cannot_represent() {
-        let bundle = files("main.typ", &[("main.typ", "ok"), ("../escape.typ", "ok")]);
+        let bundle = files(
+            "main.typ",
+            &[("main.typ", "ok"), ("a/../../escape.typ", "ok")],
+        );
 
-        assert!(failure(&bundle).contains("../escape.typ"));
+        assert!(failure(&bundle).contains("a/../../escape.typ"));
     }
 
     /// PDF/A-3b rejects an attachment without a mime type and description, and

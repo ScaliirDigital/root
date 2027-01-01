@@ -50,7 +50,7 @@ document template check ./hello
 ```
 
 ```
-PASSED  ./hello 3d0105655747 (1 files, 10515 bytes, 0 warnings)
+PASSED  hello f4f0af09642e (1 files, 10515 bytes, 0 warnings)
 ```
 
 Exit code `0` when it renders, `1` when it does not, with the compiler
@@ -64,11 +64,12 @@ document template publish hello ./hello
 ```
 
 ```
-PUBLISHED  hello v1 (3d0105655747)
+PUBLISHED  hello v1 (f4f0af09642e)
 ```
 
-Publishing first runs the example request in `__data/request.json` as a test,
-exactly like a real render, and stores no PDF. No example request, no publish:
+Publishing first validates the template: it renders the example request in
+`__data/request.json` exactly like a real one and stores no PDF. No example
+request, no publish:
 otherwise "it uploads" is the only guarantee you have. A published version is
 never overwritten; republishing identical content returns the existing version
 instead of minting a new one.
@@ -87,27 +88,31 @@ and stores nothing.
 
 ## Templates
 
-A template is a directory:
+A template is a directory. Templates that share a [brand](#brands) lie below the
+directory that contains it, at most 4 levels deep:
 
 ```text
-invoice/
-  main.typ              the entrypoint
-  brand.typ             partials and assets, imported by path
-  de.json, en.json
-  __data/request.json   an example request, for editing locally and for the
-                        test at publish. Excluded from the bundle — it stands
-                        in for what a caller sends.
+documents/
+  brand/                    identity.json, logo.svg
+  invoice/
+  sales/invoice/
+    __data/request.json     an example request, for editing locally and for the
+                            validation at publish
+    brand.typ               partials and assets, imported by path
+    de.json, en.json
+    main.typ                the entrypoint
+    template.json           the settings: which brand the template reads
+  sales/quote/
 ```
 
 Everything that varies per document travels in the request. Layout and texts
-live in the template. The identity and the logo come from a
-[brand](#brands). Templates and brands have immutable versions, so neither can
-drift between renders.
+live in the template. The identity and the logo come from the brand. Templates
+and brands have immutable versions, so neither can drift between renders.
 
 Data arrives as a value, never as syntax:
 
 ```typst
-#let request = json("/__data/request.json")
+#let request = json("__data/request.json")
 #let data = request.data
 ```
 
@@ -116,89 +121,65 @@ cannot break the document, because it never becomes part of the source.
 Missing or malformed data is a compile error, so a mistake fails loudly instead
 of rendering an empty field.
 
-At render time the server injects that same path, so the template reads the
-same file locally and in production. The path resolves against the bundle root,
-which means the entrypoint has to sit at the top of the bundle.
+At render time the server injects the request at that path, beside the
+entrypoint, so the template reads the same file locally and in production.
+`__data/` is reserved for this at every depth: local copies are never published,
+and an upload that contains one is refused.
 
 `entrypoint` defaults to `main.typ` and only needs naming for file sets with
 several roots. Each uploaded part's filename becomes its path inside the
 bundle, so `#import "brand.typ"` resolves and subdirectories survive.
 
-A template reaches nothing outside its own file set: no file system resolver,
-no package resolver, no network. Not providing them *is* the sandbox. Compiles
-run in pooled worker processes, because a runaway Typst loop cannot be
+A template reaches nothing outside its own file set and its brand: no file system
+resolver, no package resolver, no network. Not providing them *is* the sandbox.
+Compiles run in pooled worker processes, because a runaway Typst loop cannot be
 cancelled from inside its own thread.
 
-Two templates ship in the binary. `--template minimal` is the default and is
-two files; `--template invoice` is a complete Factur-X invoice and needs a
-brand:
-
-```console
-document template init ./invoice --template invoice
-```
+Two templates ship in the binary. `--template minimal` is the default and needs
+no brand; `--template invoice` is a complete Factur-X invoice and requires
+`--brand`.
 
 ## Brands
 
-A brand is an identity and a logo in a directory of their own, so several
-templates can share them:
+A brand is a directory with exactly two files, `identity.json` (`business` and
+`payment`: your company, your bank details) and `logo.svg`. Hidden files are
+ignored; anything else, an invalid identity, or a logo that is not an SVG image is
+an error. `document brand init` writes an example and never replaces an existing
+file.
 
-```text
-brand/
-  identity.json         `business` and `payment`: your company, your bank details
-  logo.svg
+A template names its brand in `template.json`, beside the entrypoint, and reads it
+by the same relative path:
+
+```json
+{ "brand": "../../brand" }
 ```
-
-```console
-document brand init ./documents/brand
-```
-
-That writes an example company and a sample logo, and never replaces an existing
-file. A template reads the brand from a fixed path, whatever the directory is
-called on disk:
 
 ```typst
-#let identity = json("/brand/identity.json")
+#let identity = json("../../brand/identity.json")
 
 #identity.business.name
-#image("/brand/logo.svg")
+#image("../../brand/logo.svg")
 ```
 
-`--brand` says which directory that is:
+The path leads 1 to 4 levels above the template directory and then
+into exactly one directory, which cannot be named `__data`. Every command and the
+server apply this rule. Nothing is found by searching: a template without
+`template.json`, or without `brand` in it, has no brand.
+
+Plain Typst, or an editor with `documents/` as its root, renders the same files:
 
 ```console
-document template check ./documents/customer/invoice --brand ./documents/brand
-document compile ./documents/customer/invoice/main.typ --brand ./documents/brand
+typst compile --root ./documents ./documents/sales/invoice/main.typ
 ```
 
-With the brand at `<documents>/brand`, the same template also compiles with plain
-Typst, or in an editor that uses `<documents>` as its root:
+`--brand` of `template check` and `compile` replaces the brand for one run, in the
+place that `template.json` names.
 
-```console
-typst compile --root ./documents ./documents/customer/invoice/main.typ
-```
-
-A brand contains these two files and nothing else, apart from hidden files, which
-are ignored. A missing file, an invalid identity, a logo that is not an SVG image
-or an additional entry is an error. If the template already contains `brand/`,
-`--brand` accepts only that directory.
+The brand is not part of the published template, whose files are named relative to
+the template directory.
 
 The server stores brands next to templates, each with its own ID and immutable
-versions:
-
-```console
-document brand check ./documents/brand
-document brand hash ./documents/brand
-document brand publish acme ./documents/brand
-document brand list
-document brand get acme 1
-```
-
-```
-PUBLISHED  acme v1 (<first 12 characters of the hash>)
-```
-
-`check`, `hash` and `publish` run the complete check first, so an invalid brand
-has no hash and is never uploaded. A brand and a template may share an ID.
+versions. A brand and a template may share an ID.
 
 | Endpoint | Answer |
 |---|---|
@@ -206,44 +187,35 @@ has no hash and is never uploaded. A brand and a template may share an ID.
 | `GET /brands` | every brand with its versions |
 | `GET /brands/{id}/{version}` | the manifest of one version, or 404 |
 
-The upload is multipart with one `file` part each for `identity.json` and
-`logo.svg`:
-
-```console
-curl -X POST localhost:8080/brands/acme \
-  -F 'file=@documents/brand/identity.json' \
-  -F 'file=@documents/brand/logo.svg'
-```
-
-The server checks that exactly these two files are present and that the identity
-is valid. It compiles nothing and does not decode the logo; only the CLI checks that
-it is an SVG image. Publishing known content returns its existing version.
+The upload is multipart with one `file` part for each of the two files. The server
+checks the files and the identity but does not decode the logo; only the CLI checks
+that it is an SVG image. Publishing known content returns its existing version.
 
 ### Rendering with a published brand
 
-Create a brand, check it, and publish it:
+From an empty directory, create a brand and a template that names it, and check
+both:
 
 ```console
-document brand init ./brand
-document brand check ./brand
-document brand publish acme ./brand
+document brand init ./documents/brand
+document template init ./documents/sales/invoice --template invoice --brand ./documents/brand
+document template check ./documents/sales/invoice
 ```
 
-Create a template, check it with the local brand, and publish it. `--brand` names
-the published brand for the test render; neither the brand nor its ID is stored
-with the template:
+Publish both. `--brand` now names the published brand for the validation, and
+replaces a `brand` in the example request. It is not stored with the template:
 
 ```console
-document template init ./invoice --template invoice
-document template check ./invoice --brand ./brand
-document template publish invoice ./invoice --brand acme@1
+document brand publish acme ./documents/brand
+document template publish invoice ./documents/sales/invoice --brand acme@1
 ```
 
 Every render then names the brand and its version, so one template serves several
 businesses:
 
 ```console
-jq '.brand = {id: "acme", version: 1}' ./invoice/__data/request.json > request.json
+jq '.brand = {id: "acme", version: 1}' \
+  ./documents/sales/invoice/__data/request.json > request.json
 
 curl -fsS -X POST localhost:8080/templates/invoice/1/render \
   -H 'content-type: application/json' \
@@ -251,20 +223,10 @@ curl -fsS -X POST localhost:8080/templates/invoice/1/render \
   -o invoice.pdf
 ```
 
-The example request may name a `brand` itself; `publish --brand` replaces it.
-
-For a single business, the template can contain the brand instead. It is then
-published and versioned with the template, and no command or request names it:
-
-```console
-document brand init ./invoice/brand
-document template check ./invoice
-document template publish invoice ./invoice
-```
-
-A render answers 422 if the brand or its version does not exist, if the template
-already contains `brand/` and the request selects another one, or if an invoice has
-no identity. A publish answers 422 for the same reasons and stores nothing.
+A render answers 422 if the template names a brand and the request selects none, or
+one that does not exist. A template without a brand ignores `brand` in the request.
+A publish answers 422 for the same reasons, and for an invalid `template.json`, and
+stores nothing.
 
 ## Invoices
 
@@ -287,12 +249,28 @@ The request carries a `document` block and the brand next to the data:
 ```
 
 Business and payment details are not in the request. The page and the XML both
-read them from `/brand/identity.json`, so they cannot name different businesses.
-That file comes from the selected brand version or from the template's own
-`brand/`.
+read them from the identity of the selected brand, so they cannot name different
+businesses. An invoice for a template without a [brand](#brands) answers 422.
 
-`template check` and `document compile` test only the page. The invoice data and
-the XML are first tested at publish, if the example request has the `document`
+Your own invoice template attaches the XML under the name the request supplies:
+
+```typst
+#if request.at("has_xml", default: false) {
+  pdf.attach(
+    request.attachment,
+    read("__data/factur-x.xml", encoding: none),
+    relationship: "alternative",
+    mime-type: "text/xml",
+    description: "Factur-X invoice data",
+  )
+}
+```
+
+Typst puts directories into the name of an attachment. With a literal
+`"factur-x.xml"` the render succeeds, but a Factur-X reader does not find the XML.
+
+`template check` and `document compile` check only the page. The invoice data and
+the XML are first checked at publish, if the example request has the `document`
 block.
 
 An invoice is always rendered as PDF/A-3b with a fixed timestamp —
@@ -310,10 +288,10 @@ One binary, whether you are editing a template or running the service.
 
 | | |
 |---|---|
-| `document template init <dir> [--template minimal\|invoice] [--compile] [--brand <dir>]` | write a built-in template, and render it with `--compile` |
+| `document template init <dir> [--template minimal\|invoice] [--compile] [--brand <dir>]` | write a built-in template that names the brand, and render it with `--compile` |
 | `document template check <dir> [--brand <dir>]` | compile against the data, exit 0 or 1 |
 | `document template hash <dir>` | the bundle's content address |
-| `document template publish <id> <dir> [--brand <id>@<version>]` | test it with the example request and store it as a new version |
+| `document template publish <id> <dir> [--brand <id>@<version>]` | validate it with the example request and store it as a new version |
 | `document template list` | what is published |
 | `document template get <id> <version>` | the manifest of one version |
 | `document brand init <dir>` | write an example identity and logo |
@@ -370,16 +348,15 @@ outlive the boot and the comparison leaks no timing.
 
 Templates are sandboxed by omission: the compilation environment provides no
 file system resolver, no package resolver and no network, so a template reaches
-nothing beyond the files handed to it. Absolute paths and `..` are rejected
-before compilation, and compiles run in worker processes so a runaway loop
-cannot take the service with it. A memory limit is **not** enforced in-process
-— `setrlimit` needs `unsafe`, which this crate forbids. Set it in your
-deployment.
+nothing beyond the files handed to it. Absolute paths, `..`, and
+[reserved paths](#templates) are rejected before compilation, and compiles run in
+worker processes so a runaway loop cannot take the service with it. A memory limit
+is **not** enforced in-process — `setrlimit` needs `unsafe`, which this crate
+forbids. Set it in your deployment.
 
-A brand's `identity.json` is published, on its own or inside a template, and a
-published version is never deleted. Put your own business details there, not a real
-customer record. The example request is sent to the server for the test render, but
-not stored.
+A brand's `identity.json` is published, and a published version is never deleted.
+Put your own business details there, not a real customer record. The example request
+is sent to the server for the validation, but not stored.
 
 ## Performance
 
@@ -409,7 +386,7 @@ across any run.
 - PDF/A-3b, with fonts embedded and the timestamp fixed
 - Factur-X generated from the invoice data — MINIMUM, BASIC and EN 16931, each validated against Mustangproject
 - Versioned, immutable templates on disk or S3, addressed by content hash
-- Published brands, versioned and stored the same way, selected per render by id and version
+- Published brands, versioned and stored the same way, named by path in `template.json` and selected per render by id and version
 - Compiles in pooled worker processes, with wall-clock and size limits
 - One binary for both: CLI and HTTP service
 

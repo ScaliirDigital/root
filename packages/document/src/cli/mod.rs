@@ -25,7 +25,7 @@ enum Command {
 Examples:
   document compile example/main.typ
   document compile example/main.typ --output example.pdf
-  document compile example/main.typ --brand ./brand
+  document compile documents/sales/invoice/main.typ --brand documents/brand
 ")]
     Compile {
         /// Typst entrypoint.
@@ -35,7 +35,7 @@ Examples:
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Brand directory the template reads as `/brand`.
+        /// Brand directory to use instead of the one `template.json` names.
         #[arg(long, value_name = "DIRECTORY")]
         brand: Option<PathBuf>,
     },

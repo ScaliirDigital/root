@@ -8,7 +8,7 @@
 //!                                           live reload in an editor, trying
 //!                                           things out. Arbitrarily dynamic.
 //!
-//!   POST /templates/{id}                    publish, gated by a test render
+//!   POST /templates/{id}                    publish, gated by a validation
 //!   POST /templates/{id}/{version}/render   data only, against a published
 //!                                           template and, if one is selected,
 //!                                           a published brand. Everything
@@ -181,7 +181,7 @@ pub async fn render_adhoc(
 /// A template is uploaded together with an example render request.
 ///
 /// No fixture, no publish -- without sample data there is nothing to render a
-/// template with. It serves only that test: the published version retains
+/// template with. It serves only the validation: the published version retains
 /// neither the request nor the brand it selects.
 pub struct PublishRequest {
     pub files: Files,
@@ -226,8 +226,8 @@ pub struct PublishResponse {
 /// Render first, store only on success. Diagnostics come back either way, so
 /// the caller can fix the template without guessing.
 ///
-/// The test is the render a caller would get, but its PDF is dropped. The brand
-/// goes into a copy of the files, so it is neither hashed nor stored.
+/// The validation is the render a caller would get, but its PDF is dropped. The
+/// brand goes into a copy of the files, so it is neither hashed nor stored.
 pub async fn publish_template(
     State(state): State<ServerState>,
     Path(id): Path<String>,
@@ -326,9 +326,9 @@ pub struct PublishedRenderRequest {
     /// about the result beyond it being a PDF.
     #[serde(default)]
     pub document: Option<DocumentSpec>,
-    /// The published brand the template reads as `/brand`.
+    /// The published brand, placed where `template.json` names it.
     ///
-    /// Absent for a template that needs none or contains its own.
+    /// Required for a template that names a brand, and ignored for any other.
     #[serde(default)]
     pub brand: Option<BrandVersion>,
 }
@@ -372,36 +372,39 @@ pub async fn render(
     //   - for ZUGFeRD: the CII XML embedded as an attachment
 }
 
-/// Adds the selected brand to the template and renders.
+/// Loads the selected brand for a template that names one, and renders.
 ///
-/// Publishing and rendering share this path, so the test render at publish
+/// Publishing and rendering share this path, so the validation at publish
 /// cannot accept what a real render refuses.
 async fn render_files(
     state: &ServerState,
-    mut files: Files,
+    files: Files,
     request: PublishedRenderRequest,
 ) -> Result<RenderedDocument, core::Error> {
-    if let Some(BrandVersion { id, version }) = request.brand {
-        let source = format!("{id}@{version}");
+    // `core::render` reports an invalid `template.json`.
+    let names_brand = matches!(files.brand_path(), Ok(Some(_)));
 
-        let (_manifest, brand) =
-            state
-                .storage
-                .get(&Id::Brand(id), version)
-                .await
-                .map_err(|error| match error {
-                    StorageError::NotFound(..) => core::Error::InvalidData(vec![error.to_string()]),
-                    _ => core::Error::Internal(error.to_string()),
-                })?;
+    let brand =
+        match request.brand {
+            Some(BrandVersion { id, version }) if names_brand => {
+                let (_manifest, brand) = state.storage.get(&Id::Brand(id), version).await.map_err(
+                    |error| match error {
+                        StorageError::NotFound(..) => {
+                            core::Error::InvalidData(vec![error.to_string()])
+                        }
+                        _ => core::Error::Internal(error.to_string()),
+                    },
+                )?;
 
-        files
-            .insert_brand(&brand, std::path::Path::new(&source))
-            .map_err(|error| core::Error::InvalidData(vec![error.to_string()]))?;
-    }
+                Some((*brand).clone())
+            }
+            _ => None,
+        };
 
     core::render(
         core::RenderRequest {
             files,
+            brand,
             data: request.data,
             archival: request.archival,
             document: request.document,

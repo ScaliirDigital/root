@@ -6,19 +6,13 @@
 
 // Two sources, two lifetimes.
 //
-// The identity comes from the selected brand, or from the template's own
-// `brand/`. The XML is generated from the same file, so the page and the XML
-// cannot name different businesses. Its path is absolute because a shared brand
-// sits beside the templates, not inside them.
+// The identity comes from the brand that `template.json` names. The XML is
+// generated from the same file, so the page and the XML cannot name different
+// businesses.
 //
 // The request is per document, injected by the host as an in-memory virtual
 // file. No fallback on purpose: missing or malformed data must fail here.
-//
-// Its path is relative on purpose: an absolute one resolves against the Typst
-// project root, which is the bundle on the server but the surrounding
-// directory in an editor. The cost is that the entrypoint has to sit at the
-// bundle root -- from a subdirectory, `__data/` would be looked for there.
-#let identity = json("/brand/identity.json")
+#let identity = json("../../brand/identity.json")
 #let request = json("__data/request.json")
 #let data = request.data
 
@@ -26,13 +20,14 @@
   panic("render data is required")
 }
 
-// The XML half of a hybrid invoice, when one is sent. The XMP metadata that
-// declares what this attachment means is added after the render -- Typst
-// cannot write it.
+// The XML half of a hybrid invoice, when one is sent. The host supplies the
+// name of the attachment, because Typst derives it from a path and a reader only
+// finds `factur-x.xml`. The XMP metadata that declares what this attachment
+// means is added after the render -- Typst cannot write it.
 #if request.at("has_xml", default: false) {
   pdf.attach(
-    "factur-x.xml",
-    read("/__data/factur-x.xml", encoding: none),
+    request.attachment,
+    read("__data/factur-x.xml", encoding: none),
     relationship: "alternative",
     mime-type: "text/xml",
     description: "Factur-X invoice data",

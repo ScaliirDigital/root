@@ -8,8 +8,8 @@
 //! The module is split by what runs where:
 //!   - [`files`]    what the compiler may see: an immutable, content-addressed
 //!     set of virtual files
-//!   - [`brand`]    the identity and the logo, checked on their own or added to
-//!     those files
+//!   - [`brand`]    the identity and the logo, and `template.json`, which names
+//!     where a template reads them
 //!   - [`engine`]   turning those files plus data into a PDF
 //!   - [`protocol`] the wire format between server and worker
 //!   - [`process`]  the server and child side: worker pool plus one engine per worker
@@ -32,7 +32,7 @@ mod profile;
 mod protocol;
 mod zugferd;
 
-pub use brand::{IDENTITY, LOGO};
+pub use brand::{IDENTITY, LOGO, TEMPLATE, brand_from};
 pub use engine::{CompileError, Document, Engine, Pdf, RENDERER, RenderOptions};
 pub use files::{Files, MAX_FILE_BYTES, MAX_FILES, REQUEST};
 pub use invoice::{Identity, Invoice, factur_x};
@@ -56,10 +56,10 @@ pub struct DocumentSpec {
 }
 
 /// Input for rendering a template, published or about to be.
-///
-/// `files` already contains the brand, if one was selected.
 pub struct RenderRequest {
     pub files: Files,
+    /// The selected brand. Ignored if the template does not name one.
+    pub brand: Option<Files>,
     pub data: serde_json::Value,
     pub archival: bool,
     pub document: Option<DocumentSpec>,
@@ -110,17 +110,29 @@ pub async fn render_adhoc(
 
 /// Renders data against a template and returns the finished PDF.
 ///
-/// Publishing runs the same function as its test and drops the PDF.
+/// Publishing runs the same function as its validation and drops the PDF.
 ///
 /// Document-specific work belongs here: schema validation, Factur-X generation,
 /// PDF/A selection and `ZUGFeRD` metadata are one pipeline and are deliberately
 /// hidden from the HTTP layer.
 pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDocument, Error> {
     // Structure first: no compiler needed, so it is the cheapest gate.
-    request
-        .files
+    let mut files = request.files;
+
+    let brand_path = files
         .validate()
+        .and_then(|()| files.brand_path())
         .map_err(|error| Error::InvalidFiles(error.to_string()))?;
+
+    if let Some(path) = &brand_path {
+        let Some(brand) = &request.brand else {
+            return Err(Error::InvalidData(vec![
+                "the template needs a brand: select one with `brand` in the request".to_owned(),
+            ]));
+        };
+
+        files.insert_brand(path, brand);
+    }
 
     let document = request.document;
 
@@ -133,20 +145,22 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
         Some(spec) => {
             let DocumentKind::Invoice = spec.kind;
 
-            let path = format!("brand/{IDENTITY}");
-
-            let identity: Identity = match request.files.content.get(&path) {
-                Some(bytes) => serde_json::from_slice(bytes).map_err(|error| {
-                    // A published brand was checked, so this is the template's
-                    // own file: not something the caller can do anything about.
-                    Error::Internal(format!("`{path}` in the template: {error}"))
-                })?,
-                None => {
-                    return Err(Error::InvalidData(vec![format!(
-                        "an invoice needs an identity: select a brand, or publish the template with its own `{path}`"
-                    )]));
-                }
+            let Some(path) = &brand_path else {
+                return Err(Error::InvalidData(vec![format!(
+                    "an invoice needs an identity: add `brand` to `{TEMPLATE}`"
+                )]));
             };
+
+            let path = format!("{path}/{IDENTITY}");
+
+            // A published brand was checked, so a broken one is not something
+            // the caller can do anything about.
+            let identity = files
+                .content
+                .get(&path)
+                .ok_or_else(|| Error::Internal(format!("`{path}`: file is missing")))?;
+            let identity: Identity = serde_json::from_slice(identity)
+                .map_err(|error| Error::Internal(format!("`{path}`: {error}")))?;
 
             let invoice: Invoice = serde_json::from_value(request.data.clone())
                 .map_err(|error| Error::InvalidData(vec![error.to_string()]))?;
@@ -177,7 +191,7 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
     };
 
     let job = Job {
-        files: request.files,
+        files,
         data: Some(request.data),
         xml,
         options,

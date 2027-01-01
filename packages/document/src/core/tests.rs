@@ -32,12 +32,10 @@ fn template(name: &str) -> Files {
 
 /// The invoice template with the sample brand, which it needs to render.
 fn invoice() -> Files {
-    let root = template_root("invoice");
-    let brand = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/brand");
     let mut files = template("invoice");
 
     files
-        .add_brand(&root, &brand)
+        .add_brand(&template_root("invoice"), None)
         .unwrap_or_else(|error| panic!("{error}"));
 
     files
@@ -139,30 +137,6 @@ fn output_is_deterministic() {
     assert_eq!(
         first, second,
         "identical input must produce identical bytes"
-    );
-}
-
-/// A published bundle must not be able to shadow what the host injects.
-#[test]
-fn rejects_reserved_internal_paths() {
-    let mut files = template("minimal");
-
-    files
-        .content
-        .insert("__data/request.json".to_owned(), b"{}".to_vec());
-
-    let mut engine = Engine::new();
-
-    let result = engine.render(
-        &files,
-        Some(&request_data("minimal")),
-        None,
-        &RenderOptions::default(),
-    );
-
-    assert!(
-        matches!(result, Err(CompileError::Files(_))),
-        "templates must not be able to shadow internal runtime files"
     );
 }
 

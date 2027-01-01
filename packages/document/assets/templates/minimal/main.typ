@@ -1,9 +1,5 @@
 // Render data is injected by the host as an in-memory virtual file. No
 // fallback on purpose: missing or malformed data must fail here.
-//
-// The path is relative because an absolute one resolves against the Typst
-// project root, which is the bundle on the server but the surrounding
-// directory in an editor.
 #let request = json("__data/request.json")
 #let data = request.data
 
