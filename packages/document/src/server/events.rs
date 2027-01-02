@@ -33,13 +33,10 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{
-    Deserialize, Serialize,
-    de::{DeserializeOwned, IgnoredAny},
-};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    core::{self, Data, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
+    core::{self, Data, Files, MAX_FILE_BYTES, MAX_FILES},
     server::runtime::ServerState,
     storage::{Id, Manifest, StorageError, Version, VersionSummary, parse_id},
 };
@@ -229,7 +226,7 @@ impl<S: Send + Sync> FromRequest<S> for PublishRequest {
         let validation = PublishedRenderRequest {
             archival: form.json("archival")?.unwrap_or_default(),
             brand: form.json("brand")?,
-            _lang: IgnoredAny,
+            lang: None,
             data: form.data()?.unwrap_or_default(),
         };
 
@@ -261,8 +258,9 @@ pub struct PublishResponse {
 /// Render first, store only on success. Diagnostics come back either way, so
 /// the caller can fix the template without guessing.
 ///
-/// The validation is the render a caller would get, but its PDF is dropped. The
-/// brand goes into a copy of the files, so it is neither hashed nor stored.
+/// The validation is the render a caller would get, once in every language the
+/// template states, but its PDFs are dropped. The brand goes into a copy of the
+/// files, so it is neither hashed nor stored.
 ///
 /// The ID is checked first: nothing is rendered that could not be stored.
 pub async fn publish_template(
@@ -272,11 +270,14 @@ pub async fn publish_template(
 ) -> Result<(StatusCode, Json<PublishResponse>), ErrorResponse> {
     let id = parse_id(&id).map_err(ErrorResponse::BadRequest)?;
 
-    let rendered = render_files(&state, request.files.clone(), request.validation).await;
-    let accepted = rendered.is_ok();
+    let validated = match load(&state, request.files.clone(), request.validation).await {
+        Ok(request) => core::validate(request, state.limits).await,
+        Err(error) => Err(error),
+    };
+    let accepted = validated.is_ok();
 
-    let (errors, warnings) = match rendered {
-        Ok(document) => (Vec::new(), document.warnings),
+    let (errors, warnings) = match validated {
+        Ok(warnings) => (Vec::new(), warnings),
         Err(core::Error::TemplateFailed { errors, warnings }) => (errors, warnings),
         Err(core::Error::InvalidData(problems)) => (problems, Vec::new()),
         Err(core::Error::InvalidFiles(message) | core::Error::Internal(message)) => {
@@ -368,9 +369,11 @@ pub struct PublishedRenderRequest {
     /// Required for a template that names a brand, and ignored for any other.
     #[serde(default)]
     pub brand: Option<BrandVersion>,
-    /// Reserved, but without an effect yet.
-    #[serde(default, rename = "lang")]
-    _lang: IgnoredAny,
+    /// One of the languages in `template.json`, whose first one is the default.
+    ///
+    /// Publishing ignores it, because the validation covers every language.
+    #[serde(default)]
+    pub lang: Option<String>,
     /// Every other field.
     #[serde(flatten)]
     pub data: Data,
@@ -394,7 +397,8 @@ pub async fn render(
         .await
         .map_err(|error| ErrorResponse::NotFound(error.to_string()))?;
 
-    let document = render_files(&state, (*files).clone(), request).await?;
+    let request = load(&state, (*files).clone(), request).await?;
+    let document = core::render(request, state.limits).await?;
 
     if document.archival {
         state
@@ -415,21 +419,28 @@ pub async fn render(
     //   - for ZUGFeRD: the CII XML embedded as an attachment
 }
 
-/// Loads the selected brand for a template that names one, and renders.
+/// Checks the files and the language, and loads the selected brand for a
+/// template that names one.
 ///
 /// Publishing and rendering share this path, so the validation at publish
 /// cannot accept what a real render refuses.
-async fn render_files(
+async fn load(
     state: &ServerState,
     files: Files,
     request: PublishedRenderRequest,
-) -> Result<RenderedDocument, core::Error> {
-    // `core::render` reports an invalid `template.json`.
-    let names_brand = matches!(files.brand_path(), Ok(Some(_)));
+) -> Result<core::RenderRequest, core::Error> {
+    let settings = files
+        .validate()
+        .and_then(|()| files.settings())
+        .map_err(|error| core::Error::InvalidFiles(error.to_string()))?;
+
+    let lang = settings
+        .language(request.lang)
+        .map_err(|problem| core::Error::InvalidData(vec![problem]))?;
 
     let brand =
         match request.brand {
-            Some(BrandVersion { id, version }) if names_brand => {
+            Some(BrandVersion { id, version }) if settings.brand.is_some() => {
                 let (_manifest, brand) = state.storage.get(&Id::Brand(id), version).await.map_err(
                     |error| match error {
                         StorageError::NotFound(..) => {
@@ -444,16 +455,14 @@ async fn render_files(
             _ => None,
         };
 
-    core::render(
-        core::RenderRequest {
-            files,
-            brand,
-            data: request.data,
-            archival: request.archival,
-        },
-        state.limits,
-    )
-    .await
+    Ok(core::RenderRequest {
+        files,
+        settings,
+        brand,
+        lang,
+        data: request.data,
+        archival: request.archival,
+    })
 }
 
 // ---------------------------------------------------------------------------

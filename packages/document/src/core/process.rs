@@ -35,7 +35,7 @@ use std::{
 };
 
 use crate::core::{
-    CompileError, Document, Engine,
+    CompileError, Document, Engine, IDENTITY, LOGO, TEMPLATE,
     protocol::{
         Job, JobResult, read_frame, read_frame_blocking, write_frame, write_frame_blocking,
     },
@@ -364,6 +364,60 @@ pub async fn compile(job: &Job, limits: Limits) -> Result<Document, CompileError
     compile_on(pool(), job, limits).await
 }
 
+/// Renders `job` in each of `languages`, one after another, and returns the
+/// documents in this order.
+///
+/// Template errors and warnings start with the language they occurred in.
+///
+/// # Errors
+///
+/// The error of [`compile`] for the first language that fails.
+pub async fn compile_each(
+    mut job: Job,
+    languages: Vec<Option<String>>,
+    limits: Limits,
+) -> Result<Vec<Document>, CompileError> {
+    let mut documents = Vec::with_capacity(languages.len());
+
+    for lang in languages {
+        job.options.lang = lang;
+
+        let result = compile(&job, limits).await;
+        documents.push(name_language(result, job.options.lang.as_deref())?);
+    }
+
+    Ok(documents)
+}
+
+/// Puts the language, if any, in front of every template error and warning.
+fn name_language(
+    result: Result<Document, CompileError>,
+    lang: Option<&str>,
+) -> Result<Document, CompileError> {
+    let Some(lang) = lang else {
+        return result;
+    };
+
+    let name = |messages: Vec<String>| {
+        messages
+            .into_iter()
+            .map(|message| format!("`{lang}`: {message}"))
+            .collect()
+    };
+
+    match result {
+        Ok(Document { pdf, warnings }) => Ok(Document {
+            pdf,
+            warnings: name(warnings),
+        }),
+        Err(CompileError::Template { errors, warnings }) => Err(CompileError::Template {
+            errors: name(errors),
+            warnings: name(warnings),
+        }),
+        Err(error) => Err(error),
+    }
+}
+
 fn timeout_error() -> CompileError {
     tracing::warn!("worker exceeded wall clock, discarding");
     CompileError::ResourceLimit
@@ -467,7 +521,18 @@ fn execute_job(engine: &mut Engine, payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>)
             ),
 
             // The template is at fault, so this is an answer, not a failure.
-            Err(CompileError::Template { errors, warnings }) => {
+            Err(CompileError::Template {
+                mut errors,
+                warnings,
+            }) => {
+                let names_brand_file = errors
+                    .iter()
+                    .any(|error| error.contains(IDENTITY) || error.contains(LOGO));
+
+                if names_brand_file && !job.names_brand {
+                    errors.push(format!("to read a brand, add `brand` to `{TEMPLATE}`"));
+                }
+
                 (JobResult::Failed { errors, warnings }, Vec::new())
             }
 
@@ -599,7 +664,7 @@ mod tests {
     fn executable_job() -> Job {
         use std::collections::BTreeMap;
 
-        use crate::core::{Data, Files, Pdf, RenderOptions};
+        use crate::core::{Data, Files, RenderOptions};
 
         Job {
             files: Files {
@@ -608,9 +673,10 @@ mod tests {
             },
             data: Data::new(),
             xml: None,
+            names_brand: false,
             options: RenderOptions {
                 timestamp: None,
-                standard: Pdf::Plain,
+                ..RenderOptions::default()
             },
         }
     }
@@ -763,6 +829,61 @@ mod tests {
             execute_job(&mut engine, &payload).expect_err("invalid source should fail the worker");
 
         assert!(error.starts_with("render failed:"));
+    }
+
+    #[test]
+    fn names_the_language_only_in_template_errors() {
+        let name = |error| {
+            let error = name_language(Err(error), Some("en"))
+                .err()
+                .expect("expected a failure");
+
+            format!("{error:?}")
+        };
+        let template = CompileError::Template {
+            errors: vec!["broken".to_owned()],
+            warnings: vec!["odd".to_owned()],
+        };
+
+        assert_eq!(
+            name(template),
+            r#"Template { errors: ["`en`: broken"], warnings: ["`en`: odd"] }"#
+        );
+        assert_eq!(name(CompileError::ResourceLimit), "ResourceLimit");
+    }
+
+    /// A template that names its brand gets the plain error, because the hint
+    /// would not help.
+    #[test]
+    fn hints_at_the_settings_only_without_a_brand() {
+        const HINT: &str = "to read a brand, add `brand` to `template.json`";
+
+        let hints = |path: &str, names_brand| {
+            let mut job = executable_job();
+            job.names_brand = names_brand;
+            job.files.content.insert(
+                "main.typ".to_owned(),
+                format!(r#"#read("{path}")"#).into_bytes(),
+            );
+
+            let payload = serde_json::to_vec(&job).expect("encode job");
+            let (outcome, _) =
+                execute_job(&mut Engine::new(), &payload).expect("the template is at fault");
+            let error = decode_outcome(&outcome, Vec::new())
+                .err()
+                .expect("expected a failure");
+
+            format!("{error:?}").contains(HINT)
+        };
+
+        for name in [IDENTITY, LOGO] {
+            let path = format!("../brand/{name}");
+
+            assert!(hints(&path, false));
+            assert!(!hints(&path, true));
+        }
+
+        assert!(!hints("gone.png", false));
     }
 
     #[test]

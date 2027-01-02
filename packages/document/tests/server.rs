@@ -972,9 +972,9 @@ fn templates_at_two_depths_share_one_published_brand() {
         assert_eq!(
             files.keys().collect::<Vec<_>>(),
             [
-                "de.json",
-                "en.json",
                 "format.typ",
+                "lang/de.json",
+                "lang/en.json",
                 "layout.typ",
                 "main.typ",
                 "template.json"
@@ -1081,6 +1081,7 @@ fn a_template_without_a_brand_ignores_the_one_in_the_request() {
 
 #[test]
 fn invalid_settings_are_refused_at_publish() {
+    const LANGUAGES: &str = "`languages` must list one or more distinct languages";
     const MISPLACED: &str = "`brand` in `template.json` must lead";
 
     let service = Service::start();
@@ -1119,6 +1120,15 @@ fn invalid_settings_are_refused_at_publish() {
             "a.txt",
             "`profile` needs `type`",
         ),
+        (
+            r#"{"languages":"de"}"#,
+            "a.txt",
+            "invalid type: string \"de\", expected a sequence",
+        ),
+        (r#"{"languages":[]}"#, "a.txt", LANGUAGES),
+        (r#"{"languages":["de","de"]}"#, "a.txt", LANGUAGES),
+        (r#"{"languages":["DE"]}"#, "a.txt", LANGUAGES),
+        (r#"{"languages":["deu"]}"#, "a.txt", LANGUAGES),
         (
             r#"{"brand":"../../brand"}"#,
             "src/__data/request.json",
@@ -1402,11 +1412,112 @@ fn reserved_names_do_not_reach_the_template() {
         &serde_json::json!({
             "archival": true,
             "brand": { "id": "acme", "version": 1 },
-            "lang": "de",
+            "lang": null,
             "title": "Hello",
         }),
     );
     assert_eq!(response.status(), 200);
+}
+
+// -----------------------------------------------------------------------------
+// Language
+// -----------------------------------------------------------------------------
+
+#[test]
+fn the_invoice_renders_in_the_language_of_the_request() {
+    let service = Service::start();
+    let _brand = publish_invoice(&service, "invoice");
+
+    let [default, german, english] = [None, Some("de"), Some("en")].map(|lang| {
+        let mut request = branded_invoice_request("acme", 1);
+
+        if let Some(lang) = lang {
+            request["lang"] = lang.into();
+        }
+
+        page_and_xml(render(&service, "invoice", &request))
+    });
+
+    for (page, _) in [&default, &german] {
+        assert!(page.contains("Rechnung"), "page text:\n{page}");
+        assert!(!page.contains("Invoice"), "page text:\n{page}");
+    }
+
+    assert!(english.0.contains("Invoice"), "page text:\n{}", english.0);
+    assert!(!english.0.contains("Rechnung"), "page text:\n{}", english.0);
+
+    assert_eq!(default.1, german.1);
+    assert_eq!(default.1, english.1);
+}
+
+#[test]
+fn a_language_the_template_does_not_offer_is_rejected() {
+    let service = Service::start();
+    let _brand = publish_invoice(&service, "invoice");
+    let (_temp, _directory) = publish_example(&service, "minimal");
+
+    let mut invoice = branded_invoice_request("acme", 1);
+    invoice["lang"] = "fr".into();
+    // The language is checked before the brand is looked up.
+    let mut stale_brand = invoice.clone();
+    stale_brand["brand"]["version"] = 99.into();
+    let minimal = serde_json::json!({ "title": "Hello", "message": "Hello", "lang": "de" });
+
+    for (template_id, request, problem) in [
+        (
+            "invoice",
+            invoice,
+            "the template does not offer `fr`, only `de`, `en`",
+        ),
+        (
+            "invoice",
+            stale_brand,
+            "the template does not offer `fr`, only `de`, `en`",
+        ),
+        (
+            "minimal",
+            minimal,
+            "the template does not offer `de`: it states no `languages` in `template.json`",
+        ),
+    ] {
+        let response = render(&service, template_id, &request);
+        assert_eq!(response.status(), 422, "{template_id}");
+
+        let body: serde_json::Value = response.json().expect("the response is not JSON");
+        assert_eq!(body, serde_json::json!({ "errors": [problem] }));
+    }
+}
+
+#[test]
+fn a_template_that_fails_in_one_language_is_not_stored() {
+    let service = Service::start();
+
+    for languages in [r#"["en","de"]"#, r#"["de","en"]"#] {
+        let response = publish_files(
+            &service,
+            "letter",
+            "main.typ",
+            &serde_json::json!({}),
+            &[
+                (
+                    "main.typ",
+                    r#"#assert(sys.inputs.lang != "en", message: "no English")"#,
+                ),
+                ("template.json", &format!(r#"{{"languages":{languages}}}"#)),
+            ],
+        );
+        assert_eq!(response.status(), 422, "{languages}");
+
+        let body: serde_json::Value = response.json().expect("the response is not JSON");
+        let error = body["errors"][0].as_str().expect("no error message");
+
+        assert!(
+            error.starts_with("`en`: ") && error.contains("no English"),
+            "{languages}: {error}"
+        );
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
 }
 
 // -----------------------------------------------------------------------------
@@ -1771,6 +1882,24 @@ fn ad_hoc_render_rejects_an_illegal_path() {
             400,
             "{path}"
         );
+    }
+}
+
+#[test]
+fn ad_hoc_render_refuses_invalid_settings() {
+    let service = Service::start();
+
+    for settings in [r#"{"languages":[]}"#, r#"{"brands":"../brand"}"#] {
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("data", "{}")
+            .part("file", file_part("main.typ", TRIVIAL))
+            .part("file", file_part("template.json", settings));
+        let response = post_multipart(&service, "/render", form);
+
+        assert_eq!(response.status(), 400, "{settings}");
+
+        let body = response.text().expect("no body");
+        assert!(body.contains("`template.json`: "), "{body}");
     }
 }
 

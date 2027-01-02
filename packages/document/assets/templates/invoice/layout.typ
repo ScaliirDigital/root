@@ -1,8 +1,4 @@
 // The colors and building blocks of the page.
-//
-// The pieces are functions that take values and content, so they nest inside each
-// other without string assembly. They read no files: the entrypoint reads the
-// inputs and passes them in.
 
 #let colors = (
   accent: rgb("#1d4ed8"),
@@ -12,7 +8,7 @@
   surface: rgb("#f9fafb"),
 )
 
-#let setup(lang: "de", footer: none, body) = {
+#let setup(lang, footer: none, body) = {
   set page(
     paper: "a4",
     margin: (x: 22mm, top: 24mm, bottom: 42mm),
@@ -25,7 +21,7 @@
   body
 }
 
-// The caller passes the logo as content. Its size is part of the layout.
+// The logo above the address line of the business.
 #let header(business, logo) = {
   set image(height: 16mm)
 

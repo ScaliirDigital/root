@@ -1,42 +1,26 @@
-// Entrypoint. It reads the inputs and composes the page. `layout.typ` holds the
-// building blocks and `format.typ` the formatters; neither reads a file.
+// An invoice: the letterhead, the lines, the totals and the notes.
 //
-// Composition and conditionals happen HERE, in typst -- not by assembling strings
-// in Rust. That is the whole point of the engine choice: the data stays data and
-// never becomes syntax.
+// `layout.typ` holds the building blocks of the page and `format.typ` the
+// formatters.
 
 #import "format.typ": date, money, percent
 #import "layout.typ": colors, footer, header, recipient, setup, summary
 
-// Two sources, two lifetimes.
-//
-// The identity comes from the brand that `template.json` names. The XML is
-// generated from the same file, so the page and the XML cannot name different
-// businesses.
-//
-// The data is per document: in a render, it replaces the example. No fallback on
-// purpose: missing or malformed data must fail here.
+// The business and its bank details, and the data of the invoice.
 #let identity = json("../../brand/identity.json")
 #let data = json("example/data.json")
 
 // ---------------------------------------------------------------------------
-// Locale
-// ---------------------------------------------------------------------------
-
-#let lang = "de"
-
-#assert(
-  lang in ("de", "en"),
-  message: "unsupported language `" + lang + "`",
-)
-
-#let strings = json(lang + ".json")
-
-// ---------------------------------------------------------------------------
-// Shape
+// Language
 //
-// The host validates against the canonical invoice schema before this runs,
-// so these are a second line of defence, not the first one.
+// `lang/` holds one file with the texts of the page per language.
+// ---------------------------------------------------------------------------
+
+#let lang = sys.inputs.at("lang", default: "de")
+#let strings = json("lang/" + lang + ".json")
+
+// ---------------------------------------------------------------------------
+// Required fields
 // ---------------------------------------------------------------------------
 
 #let require(dict, keys, where: "root") = {
@@ -58,7 +42,7 @@
 // UNTDID 5305 `AE`: the customer owes the VAT, so the invoice charges none.
 #let reverse_charge = data.totals.breakdown.any(entry => entry.category == "AE")
 
-// The XML states these reasons too. Reverse charge has its own note.
+// Each reason once. Reverse charge has its own note.
 #let exemption_reasons = {
   data.totals.breakdown
     .filter(entry => entry.category != "AE")
@@ -70,12 +54,10 @@
 // ---------------------------------------------------------------------------
 
 #show: setup.with(
-  lang: lang,
+  lang,
   footer: footer(identity.business, identity.at("payment", default: (:)), strings),
 )
 
-// The logo belongs to the brand, not to the invoice data: its path is fixed, and
-// a path in the data would be a way to reference something outside the bundle.
 #header(identity.business, image("../../brand/logo.svg"))
 #recipient(data.customer)
 
@@ -125,9 +107,7 @@
 
 #v(8pt)
 
-// Totals come from the host, never from a sum computed here: a second
-// calculation is a second source of truth, and it would be the one that
-// disagrees with the embedded XML.
+// The net amount, the VAT per rate and the total, as the data states them.
 #summary((
   [#strings.net], money(data.totals.net, currency: currency),
 
