@@ -7,6 +7,7 @@
 
 use std::{
     fs,
+    io::Read,
     net::TcpListener,
     path::{Path, PathBuf},
     process::{self, Child, Command, Output, Stdio},
@@ -1254,6 +1255,87 @@ fn a_fixture_that_is_not_a_render_request_is_rejected() {
 }
 
 // -----------------------------------------------------------------------------
+// Invalid IDs
+// -----------------------------------------------------------------------------
+
+#[test]
+fn publishing_under_an_invalid_id_stores_nothing() {
+    let service = Service::start();
+    let too_long = "a".repeat(65);
+
+    let assert_refused = |response: reqwest::blocking::Response| {
+        let url = response.url().to_string();
+        assert_eq!(response.status(), 400, "{url}");
+        assert_eq!(
+            response
+                .json::<serde_json::Value>()
+                .expect("the response is not JSON"),
+            serde_json::json!({
+                "errors": ["an ID consists of 1 to 64 ASCII letters, digits, `-` and `_`"]
+            }),
+            "{url}"
+        );
+    };
+
+    for id in ["a%2Fb", "a%2F", "a.b", "a%20b", &too_long] {
+        // The ID is checked first, so a template that does not compile gets the
+        // same answer.
+        for source in [TRIVIAL, "#definitely-does-not-exist()"] {
+            assert_refused(publish_files(
+                &service,
+                id,
+                "main.typ",
+                r#"{"data":{}}"#,
+                &[("main.typ", source)],
+            ));
+        }
+
+        let form = reqwest::blocking::multipart::Form::new()
+            .part("file", file_part("identity.json", SAMPLE_IDENTITY))
+            .part("file", file_part("logo.svg", "<svg/>"));
+        assert_refused(post_multipart(&service, &format!("/brands/{id}"), form));
+    }
+
+    let stored = fs::read_dir(service.data.path())
+        .expect("failed to read server data directory")
+        .count();
+    assert_eq!(stored, 0);
+}
+
+#[test]
+fn an_invalid_id_answers_like_an_unknown_one() {
+    let service = Service::start();
+
+    let _brand = publish_invoice(&service, "invoice");
+    let request = serde_json::json!({ "data": {} });
+
+    for (encoded, id) in [("unknown", "unknown"), ("a.b", "a.b"), ("a%2Fb", "a/b")] {
+        let rendered = render(&service, encoded, &request);
+        let manifest = reqwest::blocking::get(format!("{}/templates/{encoded}/1", service.base()))
+            .expect("the request failed");
+        let brand_manifest =
+            reqwest::blocking::get(format!("{}/brands/{encoded}/1", service.base()))
+                .expect("the request failed");
+        let selected = render(&service, "invoice", &branded_invoice_request(id, 1));
+
+        for (response, status, kind) in [
+            (rendered, 404, "template"),
+            (manifest, 404, "template"),
+            (brand_manifest, 404, "brand"),
+            (selected, 422, "brand"),
+        ] {
+            assert_eq!(response.status(), status, "{kind} {id}");
+            assert_eq!(
+                response
+                    .json::<serde_json::Value>()
+                    .expect("the response is not JSON"),
+                serde_json::json!({ "errors": [format!("{kind} `{id}` version 1 not found")] })
+            );
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Listing and manifests
 // -----------------------------------------------------------------------------
 
@@ -2363,6 +2445,140 @@ fn server_fails_when_template_index_is_corrupt() {
     assert!(
         !output.status.success(),
         "server unexpectedly started with a corrupt template index"
+    );
+}
+
+/// A template may contain any file. One that looks like a manifest must neither
+/// stop the start nor add a template or a brand.
+#[test]
+fn a_manifest_inside_a_template_changes_nothing_after_a_restart() {
+    let mut service = Service::start();
+
+    let foreign = |kind: &str| {
+        serde_json::json!({
+            kind: "foreign",
+            "version": 1,
+            "content_hash": "",
+            "files": {},
+            "renderer": "",
+            "created_at": "",
+        })
+        .to_string()
+    };
+
+    for (id, manifest) in [
+        ("invalid", "{not json".to_owned()),
+        ("template", foreign("template_id")),
+        ("brand", foreign("brand_id")),
+    ] {
+        let response = publish_files(
+            &service,
+            id,
+            "main.typ",
+            r#"{"data":{}}"#,
+            &[("main.typ", TRIVIAL), ("1/manifest.json", &manifest)],
+        );
+        assert_eq!(response.status(), 201, "{id}");
+    }
+
+    let templates = get_json(&service, "/templates");
+    assert_eq!(templates.as_array().map(Vec::len), Some(3));
+
+    service.restart();
+
+    assert_eq!(get_json(&service, "/templates"), templates);
+    assert_eq!(get_json(&service, "/brands"), serde_json::json!([]));
+}
+
+#[test]
+fn a_template_reads_its_own_manifest_after_a_restart() {
+    let mut service = Service::start();
+
+    let response = publish_files(
+        &service,
+        "own",
+        "main.typ",
+        r#"{"data":{}}"#,
+        &[
+            ("main.typ", r#"#json("manifest.json").title"#),
+            ("manifest.json", r#"{"title":"Packing list"}"#),
+        ],
+    );
+    assert_eq!(response.status(), 201);
+
+    service.restart();
+
+    let response = render(&service, "own", &serde_json::json!({ "data": {} }));
+    assert_eq!(response.status(), 200);
+
+    let page = lopdf::Document::load_mem(&response.bytes().expect("no body"))
+        .expect("the response is not a pdf")
+        .extract_text(&[1])
+        .expect("failed to extract text");
+    assert!(page.contains("Packing list"), "unexpected page: {page}");
+}
+
+/// Publishes a template as `invoice`, stops the service and renames the stored
+/// directory.
+fn rename_stored_template(name: &str) -> Service {
+    let mut service = Service::start();
+    let (_temp, _directory) = publish_example(&service, "invoice");
+
+    service.stop();
+
+    let templates = service.data.path().join("templates");
+    fs::rename(templates.join("invoice"), templates.join(name))
+        .expect("failed to rename the stored template");
+
+    service
+}
+
+#[test]
+fn server_fails_when_a_manifest_differs_from_its_path() {
+    let service = rename_stored_template("letter");
+
+    let output = server_command(service.port)
+        .env("DOCUMENT_DATA_DIR", service.data.path())
+        .stdout(Stdio::piped())
+        .output()
+        .expect("failed to run document server");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(!output.status.success());
+    assert!(
+        stdout.contains(
+            "manifest `templates/letter/1/manifest.json` belongs to template `invoice` version 1"
+        ),
+        "unexpected log: {stdout}"
+    );
+}
+
+#[test]
+fn server_skips_a_template_under_an_invalid_id_with_a_warning() {
+    let mut service = rename_stored_template("invoice.v2");
+
+    service.child = server_command(service.port)
+        .env("DOCUMENT_DATA_DIR", service.data.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("failed to restart the service");
+    service.wait_until_ready();
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+
+    let mut log = service.child.stdout.take().expect("stdout is not piped");
+    service.stop();
+
+    let mut stdout = String::new();
+    log.read_to_string(&mut stdout)
+        .expect("failed to read the log");
+
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.contains("WARN")
+                && line.contains("templates/invoice.v2/1/manifest.json")),
+        "no warning in: {stdout}"
     );
 }
 

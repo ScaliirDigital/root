@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -302,6 +302,36 @@ fn init_reports_a_failing_render() {
         .arg("--compile"));
 
     assert_failure(&output);
+}
+
+/// The server refuses an invalid ID, so the hint never names one.
+#[test]
+fn init_suggests_a_valid_id() {
+    for (name, id) in [("letter", "letter"), ("invoice.v2", "template")] {
+        for brand in [false, true] {
+            let temp = temp();
+            let directory = temp.path().join(name);
+            let mut init = document();
+            init.args(["template", "init"]).arg(&directory);
+
+            let mut hint = format!("  document template publish {id} {}", directory.display());
+
+            if brand {
+                init.arg("--brand").arg(temp.path().join("brand"));
+                hint.push_str(" --brand acme@1");
+            }
+
+            let output = run(&mut init);
+
+            assert_success(&output);
+
+            let printed = stdout(&output);
+            assert!(
+                printed.lines().any(|line| line == hint),
+                "no `{hint}` in:\n{printed}"
+            );
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -614,6 +644,59 @@ fn publish_accepts_explicit_data() {
         .arg(&server));
 
     assert_success(&output);
+}
+
+// -----------------------------------------------------------------------------
+// IDs of templates and brands
+// -----------------------------------------------------------------------------
+
+/// An ID goes into the URL as it is, so `a?b` would name `a`.
+#[test]
+fn an_invalid_id_is_refused_before_anything_is_sent() {
+    let temp = temp();
+    let template = init_template(temp.path(), "template");
+    let brand = init_brand(temp.path(), "brand");
+    let (template, brand) = (path_str(&template), path_str(&brand));
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind test server");
+    listener
+        .set_nonblocking(true)
+        .expect("failed to make the listener non-blocking");
+    let server = format!(
+        "http://{}",
+        listener.local_addr().expect("listener has no address")
+    );
+
+    let refuse = |args: &[&str]| {
+        let output = run(document().args(args).args(["--server", &server]));
+        let stderr = stderr(&output);
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("an ID consists of 1 to 64 ASCII letters, digits, `-` and `_`"),
+            "{args:?}: {stderr}"
+        );
+    };
+
+    let too_long = "a".repeat(65);
+
+    for id in ["a?b", "a/b", "a.b", "a b", "", &too_long] {
+        refuse(&["template", "publish", id, template]);
+        refuse(&["template", "get", id, "1"]);
+        refuse(&["brand", "publish", id, brand]);
+        refuse(&["brand", "get", id, "1"]);
+
+        // Without an ID, the value is not `<id>@<version>` at all.
+        if !id.is_empty() {
+            let selected = format!("{id}@1");
+            refuse(&[
+                "template", "publish", "invoice", template, "--brand", &selected,
+            ]);
+        }
+    }
+
+    let error = listener.accept().expect_err("a request reached the server");
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
 }
 
 // -----------------------------------------------------------------------------

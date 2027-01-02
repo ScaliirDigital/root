@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::{
     core::{self, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
     server::runtime::ServerState,
-    storage::{Id, Manifest, StorageError, Version, VersionSummary},
+    storage::{Id, Manifest, StorageError, Version, VersionSummary, parse_id},
 };
 
 // ---------------------------------------------------------------------------
@@ -228,11 +228,15 @@ pub struct PublishResponse {
 ///
 /// The validation is the render a caller would get, but its PDF is dropped. The
 /// brand goes into a copy of the files, so it is neither hashed nor stored.
+///
+/// The ID is checked first: nothing is rendered that could not be stored.
 pub async fn publish_template(
     State(state): State<ServerState>,
     Path(id): Path<String>,
     request: PublishRequest,
-) -> (StatusCode, Json<PublishResponse>) {
+) -> Result<(StatusCode, Json<PublishResponse>), ErrorResponse> {
+    let id = parse_id(&id).map_err(ErrorResponse::BadRequest)?;
+
     let rendered = render_files(&state, request.files.clone(), request.fixture).await;
     let accepted = rendered.is_ok();
 
@@ -254,7 +258,7 @@ pub async fn publish_template(
         warnings,
     };
 
-    publish(&state, &request.files, response).await
+    Ok(publish(&state, &request.files, response).await)
 }
 
 /// Checked, but not compiled: a brand renders only as part of a template.
@@ -264,6 +268,7 @@ pub async fn publish_brand(
     request: Request,
 ) -> Result<(StatusCode, Json<PublishResponse>), ErrorResponse> {
     let files = Form::read(request).await?.into_files(String::new());
+    let id = parse_id(&id).map_err(ErrorResponse::BadRequest)?;
     let checked = files.check_brand(std::path::Path::new(""));
 
     let response = PublishResponse {

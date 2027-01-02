@@ -10,6 +10,7 @@ use crate::{
     core::{
         CompileError, Files, Job, Limits, REQUEST, RenderOptions, TEMPLATE, brand_from, compile,
     },
+    storage::parse_id,
 };
 
 /// The part of the publish response worth showing. Everything else the server
@@ -72,6 +73,7 @@ Examples:
 ")]
     Publish {
         /// Stable identifier of the template.
+        #[arg(value_parser = parse_id)]
         template_id: String,
 
         /// Root directory of the template bundle.
@@ -139,6 +141,7 @@ Examples:
 ")]
     Get {
         /// Stable identifier of the template.
+        #[arg(value_parser = parse_id)]
         template_id: String,
 
         /// Version to show.
@@ -230,13 +233,15 @@ pub(crate) fn run(command: Command) -> ExitCode {
     }
 }
 
-/// Parses `<id>@<version>`. Splits at the last `@`, so an ID may contain one.
+/// Parses `<id>@<version>`.
 fn parse_brand(value: &str) -> Result<(String, u32), String> {
-    value
+    let (id, version) = value
         .rsplit_once('@')
         .filter(|(id, _)| !id.is_empty())
-        .and_then(|(id, version)| Some((id.to_owned(), version.parse().ok()?)))
-        .ok_or_else(|| "expected `<id>@<version>`, for example `acme@1`".to_owned())
+        .and_then(|(id, version)| Some((id, version.parse().ok()?)))
+        .ok_or_else(|| "expected `<id>@<version>`, for example `acme@1`".to_owned())?;
+
+    Ok((parse_id(id)?, version))
 }
 
 /// Compiles a bundle against its fixture without touching a server.
@@ -703,9 +708,9 @@ fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>
         return ExitCode::FAILURE;
     }
 
-    // The directory name doubles as the template id in the hint below, and as
-    // the name of the rendered file: `init ./invoice` should not leave a
-    // `hello.pdf` behind.
+    // The directory name doubles as the name of the rendered file: `init
+    // ./invoice` should not leave a `hello.pdf` behind. It is also the template
+    // ID in the hint below, if it is a valid one.
     let name = directory
         .file_name()
         .and_then(|name| name.to_str())
@@ -734,7 +739,11 @@ fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>
     println!("  document template check {}", directory.display());
     println!("  document compile {}", main.display());
 
-    let publish = format!("document template publish {name} {}", directory.display());
+    let template_id = parse_id(name).unwrap_or_else(|_| "template".to_owned());
+    let publish = format!(
+        "document template publish {template_id} {}",
+        directory.display()
+    );
 
     if let Some(brand) = brand {
         println!("  document brand publish acme {}", brand.display());

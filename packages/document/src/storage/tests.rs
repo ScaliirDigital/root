@@ -453,6 +453,42 @@ async fn s3_connect_reports_unreachable_store() {
 }
 
 // -----------------------------------------------------------------------------
+// ID
+// -----------------------------------------------------------------------------
+
+#[test]
+fn parse_id_accepts_letters_digits_hyphen_and_underscore() {
+    for id in ["a", "7", "-", "_", "Invoice-2_b", &"a".repeat(64)] {
+        assert_eq!(parse_id(id), Ok(id.to_owned()));
+    }
+}
+
+#[test]
+fn parse_id_rejects_everything_else_with_the_rule() {
+    for id in [
+        "",
+        &"a".repeat(65),
+        "a/b",
+        "a/",
+        "/a",
+        "a.b",
+        "..",
+        "a b",
+        "a?b",
+        "a%2Fb",
+        "a@b",
+        "é",
+        "a\0b",
+    ] {
+        assert_eq!(
+            parse_id(id),
+            Err("an ID consists of 1 to 64 ASCII letters, digits, `-` and `_`".to_owned()),
+            "{id:?}"
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Manifest
 // -----------------------------------------------------------------------------
 
@@ -690,6 +726,93 @@ async fn load_rejects_corrupt_manifest() {
     ));
 }
 
+/// A bundle may contain any file, also one that looks like a manifest. Under the
+/// ID `files`, the path of a bundle file resembles a manifest path the most.
+#[tokio::test]
+async fn load_never_reads_a_bundle_file_as_a_manifest() {
+    let foreign = Manifest::new(&template("foreign"), 1, &files(b"foreign"));
+    let mut bundle = files(b"own");
+    bundle
+        .content
+        .insert("manifest.json".to_owned(), b"not json".to_vec());
+    bundle.content.insert(
+        "1/manifest.json".to_owned(),
+        serde_json::to_vec(&foreign).expect("encode manifest"),
+    );
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = Storage::s3(Arc::clone(&objects));
+
+    for id in ["invoice", "files"] {
+        writer
+            .publish(&template(id), &bundle)
+            .await
+            .expect("publish");
+    }
+
+    let reader = Storage::s3(objects);
+
+    assert_eq!(reader.load().await.expect("load"), 2);
+    assert_eq!(
+        reader.list().into_keys().collect::<Vec<_>>(),
+        [template("files"), template("invoice")]
+    );
+
+    let (_, stored) = reader.get(&template("files"), 1).await.expect("get");
+    assert_eq!(stored.content, bundle.content);
+}
+
+#[tokio::test]
+async fn load_skips_manifests_under_an_invalid_id() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer = Storage::s3(Arc::clone(&objects));
+
+    for id in ["a.b", "a/b", "a/files", "valid"] {
+        writer
+            .publish(&template(id), &files(b"x"))
+            .await
+            .expect("publish");
+    }
+
+    let reader = Storage::s3(objects);
+
+    assert_eq!(reader.load().await.expect("load"), 1);
+    assert_eq!(reader.latest(&template("valid")), Some(1));
+}
+
+#[tokio::test]
+async fn load_rejects_a_manifest_that_differs_from_its_path() {
+    let location = manifest_path(&template("invoice"), 1);
+
+    for (id, version) in [
+        (template("letter"), 1),
+        (Id::Brand("invoice".to_owned()), 1),
+        (template("invoice"), 2),
+    ] {
+        let storage = Storage::memory();
+        let manifest = Manifest::new(&id, version, &files(b"x"));
+
+        storage
+            .objects
+            .put(
+                &location,
+                PutPayload::from(serde_json::to_vec(&manifest).expect("encode manifest")),
+            )
+            .await
+            .expect("seed manifest");
+
+        let error = storage.load().await.expect_err("load must fail");
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "manifest `templates/invoice/1/manifest.json` belongs to {id} version {version}"
+            )
+        );
+        assert!(storage.list().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn load_rebuilds_index() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -765,9 +888,17 @@ async fn load_propagates_manifest_read_error() {
 
     let storage = Storage::s3(Arc::new(fault));
 
-    let result = storage.load().await;
+    let error = storage
+        .load()
+        .await
+        .expect_err("load must fail")
+        .to_string();
 
-    assert!(matches!(result, Err(StorageError::Backend(_))));
+    assert!(
+        error.contains("`templates/invoice/1/manifest.json`"),
+        "{error}"
+    );
+    assert!(error.contains("injected get failure"), "{error}");
 }
 
 #[tokio::test]
@@ -788,9 +919,17 @@ async fn load_propagates_manifest_body_error() {
 
     let storage = Storage::s3(Arc::new(fault));
 
-    let result = storage.load().await;
+    let error = storage
+        .load()
+        .await
+        .expect_err("load must fail")
+        .to_string();
 
-    assert!(matches!(result, Err(StorageError::Backend(_))));
+    assert!(
+        error.contains("`templates/invoice/1/manifest.json`"),
+        "{error}"
+    );
+    assert!(error.contains("injected body failure"), "{error}");
 }
 
 // -----------------------------------------------------------------------------
@@ -1083,4 +1222,55 @@ fn manifest_path_has_expected_layout() {
         manifest_path(&template("invoice"), 42).to_string(),
         "templates/invoice/42/manifest.json"
     );
+}
+
+#[test]
+fn published_at_is_the_inverse_of_manifest_path() {
+    for id in [
+        template("invoice"),
+        Id::Brand("acme".to_owned()),
+        template("files"),
+    ] {
+        for version in [1, 42, Version::MAX] {
+            assert_eq!(
+                published_at(&manifest_path(&id, version)),
+                Some((id.clone(), version))
+            );
+        }
+    }
+}
+
+#[test]
+fn published_at_rejects_every_other_path() {
+    for path in [
+        "artifacts/a/1/manifest.json",
+        "templates/a/0/manifest.json",
+        "templates/a/01/manifest.json",
+        "templates/a/+1/manifest.json",
+        "templates/a/4294967296/manifest.json",
+        "templates/a/draft/manifest.json",
+        "templates/a/1/main.typ",
+        "templates/a.b/1/manifest.json",
+        "templates/a/manifest.json",
+        "templates/a/b/1/manifest.json",
+    ] {
+        assert_eq!(published_at(&ObjectPath::from(path)), None, "{path}");
+    }
+}
+
+#[test]
+fn is_bundle_file_recognizes_files_below_a_content_hash() {
+    let content_hash = files(b"x").hash().to_string();
+
+    for id in ["a", "files", "a.b", "a/b"] {
+        let location = file_path(&template(id), &content_hash, "1/manifest.json");
+
+        assert!(is_bundle_file(&location), "{location}");
+    }
+
+    for id in ["a", "files", "a/files"] {
+        let location = manifest_path(&template(id), 1);
+
+        assert!(!is_bundle_file(&location), "{location}");
+    }
 }

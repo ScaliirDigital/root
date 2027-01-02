@@ -11,6 +11,7 @@ use crate::{
         template::{StarterFile, broken, show, upload, write_files},
     },
     core::{Files, IDENTITY, LOGO},
+    storage::parse_id,
 };
 
 /// The example company. The tests render the built-in invoice template with it.
@@ -66,6 +67,7 @@ Examples:
 ")]
     Publish {
         /// Stable identifier of the brand.
+        #[arg(value_parser = parse_id)]
         brand_id: String,
 
         /// Directory with `identity.json` and `logo.svg`.
@@ -98,6 +100,7 @@ Examples:
 ")]
     Get {
         /// Stable identifier of the brand.
+        #[arg(value_parser = parse_id)]
         brand_id: String,
 
         /// Version to show.
