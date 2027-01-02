@@ -8,7 +8,7 @@
 use std::{
     fs,
     io::Read,
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{self, Child, Command, Output, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -25,7 +25,13 @@ const EXE: &str = env!("CARGO_BIN_EXE_document");
 /// Not chosen by the operating system: it takes ports from the range it also
 /// uses for outgoing connections, so a parallel test could occupy the port
 /// before the service does. These ports lie below that range, and each is
-/// handed out once. The process id keeps concurrent test runs apart.
+/// handed out once, so a service can also stop and start again on its port. The
+/// process id keeps concurrent test runs apart.
+///
+/// Checked by connecting, not by binding: a child process that a parallel test
+/// spawns inherits every open descriptor until it executes its program. It
+/// would keep a listener from this check open after it is closed here, and the
+/// service would find its port in use.
 fn free_port() -> u16 {
     const FIRST: u32 = 10_000;
     const COUNT: u32 = 20_000;
@@ -36,7 +42,7 @@ fn free_port() -> u16 {
     (0..COUNT)
         .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed)) % COUNT)
         .filter_map(|port| u16::try_from(port).ok())
-        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .find(|port| TcpStream::connect(("127.0.0.1", *port)).is_err())
         .expect("no free port")
 }
 
