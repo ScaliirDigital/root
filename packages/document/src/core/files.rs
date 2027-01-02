@@ -133,8 +133,9 @@ impl Files {
     /// would receive. Nested paths are kept as they are, so
     /// `#import "components/header.typ"` resolves exactly as it does on disk.
     ///
-    /// Only hidden files are left out. The result also contains the example data
-    /// and files that [`Files::validate`] refuses.
+    /// Hidden files and files that [`is_template_file`] refuses are left out. The
+    /// result also contains the example data and files that [`Files::validate`]
+    /// refuses.
     ///
     /// # Errors
     ///
@@ -158,6 +159,18 @@ impl Files {
 /// example, so the template compiles in an editor. It is never published: a
 /// render puts the data of the request in its place.
 pub const EXAMPLE: &str = "example/data.json";
+
+/// How the name of a file in a template may end.
+const ENDINGS: [&str; 8] = [
+    ".gif", ".jpeg", ".jpg", ".json", ".png", ".svg", ".typ", ".webp",
+];
+
+/// Whether a file with this name or path may be part of a template.
+pub fn is_template_file(name: &std::ffi::OsStr) -> bool {
+    ENDINGS
+        .iter()
+        .any(|ending| name.as_encoded_bytes().ends_with(ending.as_bytes()))
+}
 
 /// The data of one document.
 pub type Data = serde_json::Map<String, serde_json::Value>;
@@ -225,9 +238,8 @@ fn collect_entries(
         let path = entry.path();
 
         let name = entry.file_name();
-        let name = entry_name(&name, &path)?;
 
-        if name.starts_with('.') {
+        if name.as_encoded_bytes().starts_with(b".") {
             continue;
         }
 
@@ -235,6 +247,13 @@ fn collect_entries(
             path: path.display().to_string(),
             source: error,
         })?;
+
+        // Follows links, so that a link to a directory is refused below.
+        if !path.is_dir() && !is_template_file(&name) {
+            continue;
+        }
+
+        entry_name(&name, &path)?;
 
         if metadata.is_symlink() {
             return Err(FilesError::IllegalPath(path.display().to_string()));
@@ -467,6 +486,48 @@ mod tests {
         }
     }
 
+    /// A stored template may contain a file that an upload may not.
+    #[test]
+    fn accepts_a_file_that_an_upload_may_not_contain() {
+        files("main.typ", &["archive.zip", "main.typ"])
+            .validate()
+            .expect("a stored template stays valid");
+    }
+
+    // -----------------------------------------------------------------------
+    // File names
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn accepts_only_the_lowercase_endings() {
+        for name in [
+            "main.typ",
+            "template.json",
+            "assets/seal.svg",
+            "photo.gif",
+            "photo.jpeg",
+            "photo.jpg",
+            "photo.png",
+            "photo.webp",
+            "main.bak.typ",
+            ".typ",
+        ] {
+            assert!(is_template_file(name.as_ref()), "{name}");
+        }
+
+        for name in [
+            "main.TYP",
+            "photo.PNG",
+            "archive.zip",
+            "LICENSE",
+            "main.typ.bak",
+            "typ",
+            "parts.typ/archive.zip",
+        ] {
+            assert!(!is_template_file(name.as_ref()), "{name}");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Data
     // -----------------------------------------------------------------------
@@ -546,7 +607,7 @@ mod tests {
 
         write(
             root.path(),
-            "big.bin",
+            "big.typ",
             &vec![0u8; usize::try_from(MAX_FILE_BYTES).expect("limit fits in usize") + 1],
         );
 
@@ -566,6 +627,59 @@ mod tests {
         let error = Files::read_dir(root.path(), "main.typ").expect_err("too many files");
 
         assert!(error.to_string().contains("too many files"));
+    }
+
+    #[test]
+    fn leaves_out_every_other_file() {
+        let root = tempfile::tempdir().expect("temporary directory");
+
+        write(root.path(), "main.typ", b"= ok");
+        write(root.path(), "assets/seal.svg", b"<svg/>");
+        write(root.path(), "assets/LICENSE", b"ignored");
+        write(root.path(), "photo.PNG", b"ignored");
+        write(
+            root.path(),
+            "big.bin",
+            &vec![0u8; usize::try_from(MAX_FILE_BYTES).expect("limit fits in usize") + 1],
+        );
+
+        for index in 0..=MAX_FILES {
+            write(root.path(), &format!("file{index}.txt"), b"ignored");
+        }
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("gone", root.path().join("link.txt")).expect("create symlink");
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let name = std::ffi::OsStr::from_bytes(b"a\xff.txt");
+            std::fs::write(root.path().join(name), b"ignored").expect("write file");
+        }
+
+        let files = Files::read_dir(root.path(), "main.typ").expect("read template directory");
+
+        assert_eq!(
+            files.content.keys().collect::<Vec<_>>(),
+            ["assets/seal.svg", "main.typ"]
+        );
+    }
+
+    /// Leaving it out would silently lose every file in it.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_symlink_to_a_directory() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let target = tempfile::tempdir().expect("temporary directory");
+
+        write(root.path(), "main.typ", b"= ok");
+        std::os::unix::fs::symlink(target.path(), root.path().join("assets"))
+            .expect("create symlink");
+
+        let error = Files::read_dir(root.path(), "main.typ").expect_err("symlinks are refused");
+
+        assert!(error.to_string().contains("illegal virtual path"));
     }
 
     /// A link could point outside the directory the caller meant to publish.

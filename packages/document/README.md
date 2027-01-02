@@ -126,7 +126,9 @@ not data. `__data/` is reserved for `document`.
 
 `entrypoint` defaults to `main.typ` and only needs naming for file sets with
 several roots. Each uploaded part's filename becomes its path inside the
-bundle, so `#import "layout.typ"` resolves and subdirectories survive.
+bundle, so `#import "layout.typ"` resolves and subdirectories survive. A template
+consists only of files ending in `.gif`, `.jpeg`, `.jpg`, `.json`, `.png`, `.svg`,
+`.typ` or `.webp`. The CLI leaves out any other file, and the server refuses it.
 
 A template reaches nothing outside its own file set and its brand: no file system
 resolver, no package resolver, no network. Not providing them *is* the sandbox.

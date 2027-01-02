@@ -34,7 +34,7 @@ mod zugferd;
 
 pub use brand::{IDENTITY, LOGO, brand_from};
 pub use engine::{CompileError, Document, Engine, Pdf, RENDERER, RenderOptions};
-pub use files::{Data, Files, MAX_FILE_BYTES, MAX_FILES, parse_data};
+pub use files::{Data, Files, MAX_FILE_BYTES, MAX_FILES, is_template_file, parse_data};
 pub use invoice::{Identity, Invoice, factur_x};
 pub use process::{Limits, initialize, run_worker, shutdown, start};
 pub use profile::Profile;

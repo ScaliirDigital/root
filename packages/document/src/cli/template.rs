@@ -25,8 +25,10 @@ pub(crate) enum Command {
     ///
     /// By convention, the directory contains `main.typ` as its entrypoint,
     /// `example/data.json` as its example data, and `template.json` if it reads a
-    /// brand, offers languages, or produces invoices. It may contain assets and
-    /// nested component directories.
+    /// brand, offers languages, or produces invoices. Files in nested directories
+    /// belong to the template too. Only names that end in `.gif`, `.jpeg`, `.jpg`,
+    /// `.json`, `.png`, `.svg`, `.typ` or `.webp` count, every other file is left
+    /// out.
     ///
     /// Renders the example data in every language of `template.json`. For a
     /// template with the type `invoice`, the data must also be a valid invoice of
@@ -60,8 +62,9 @@ Examples:
 
     /// Publish a local template directory as a new immutable version.
     ///
-    /// All files below the directory are uploaded while preserving their
-    /// relative paths. The server stores them only if they render with the
+    /// All files below the directory whose names end in `.gif`, `.jpeg`, `.jpg`,
+    /// `.json`, `.png`, `.svg`, `.typ` or `.webp` are uploaded while preserving
+    /// their relative paths. The server stores them only if they render with the
     /// example data in every language of `template.json`. The data is not stored.
     /// For a template with the type `invoice`, it must also be a valid invoice.
     #[command(after_help = "\

@@ -141,11 +141,24 @@ impl Form {
 
     /// Consumes the form into the files of a template.
     ///
-    /// Example data among them is refused, because it would have no effect: the
-    /// data of a render takes its place.
+    /// A file that cannot be part of a template is refused. So is example data,
+    /// because it would have no effect: the data of a render takes its place.
     fn into_template(self) -> Result<Files, ErrorResponse> {
         let entrypoint = form_entrypoint(&self)?;
         let files = self.into_files(entrypoint);
+
+        if let Some(path) = files
+            .content
+            .keys()
+            .find(|path| !core::is_template_file(path.as_ref()))
+        {
+            return Err(ErrorResponse::BadRequest(format!(
+                "`{path}` is not part of a template: \
+                 a file name must end in `.gif`, `.jpeg`, `.jpg`, `.json`, \
+                 `.png`, `.svg`, `.typ` or `.webp`"
+            )));
+        }
+
         let path = files.example_path();
 
         if files.content.contains_key(&path) {
