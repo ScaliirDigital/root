@@ -36,7 +36,7 @@ use axum::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    core::{self, DocumentSpec, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
+    core::{self, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
     server::runtime::ServerState,
     storage::{Id, Manifest, StorageError, Version, VersionSummary},
 };
@@ -314,18 +314,16 @@ async fn publish(
 // stored, only the data of this one document comes in.
 // ---------------------------------------------------------------------------
 
+/// The data of one document and how to render it.
+///
+/// `template.json` decides what kind of document the template produces, not the
+/// request. Unknown fields are ignored.
 #[derive(Deserialize)]
 pub struct PublishedRenderRequest {
     pub data: serde_json::Value,
     /// Set for anything that will be archived. Fixed timestamp + PDF/A-3.
     #[serde(default)]
     pub archival: bool,
-    /// What kind of document this is meant to be.
-    ///
-    /// Absent means "just render the template": no schema, no XML, no claims
-    /// about the result beyond it being a PDF.
-    #[serde(default)]
-    pub document: Option<DocumentSpec>,
     /// The published brand, placed where `template.json` names it.
     ///
     /// Required for a template that names a brand, and ignored for any other.
@@ -407,7 +405,6 @@ async fn render_files(
             brand,
             data: request.data,
             archival: request.archival,
-            document: request.document,
         },
         state.limits,
     )

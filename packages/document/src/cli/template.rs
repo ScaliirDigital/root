@@ -26,7 +26,11 @@ pub(crate) enum Command {
     ///
     /// By convention, the directory contains `main.typ` as its entrypoint,
     /// `__data/request.json` as its example request, and `template.json` if it
-    /// reads a brand. It may contain assets and nested component directories.
+    /// reads a brand or produces invoices. It may contain assets and nested
+    /// component directories.
+    ///
+    /// Only the page is rendered. The data of an invoice is first checked at
+    /// publish.
     #[command(after_help = "\
 Examples:
   document template check ./documents/invoice
@@ -57,7 +61,8 @@ Examples:
     ///
     /// All files below the directory are uploaded while preserving their
     /// relative paths. The server stores them only if the example request
-    /// renders.
+    /// renders. For a template with the type `invoice`, its data must also be a
+    /// valid invoice.
     #[command(after_help = "\
 Examples:
   document template publish invoice ./documents/invoice
@@ -168,7 +173,8 @@ Examples:
 
         /// Brand directory the template reads. It does not have to exist yet.
         ///
-        /// Its path relative to the template is written to `template.json`. The
+        /// Its path relative to the template is written to `template.json`. For
+        /// the invoice template, the file also contains `profile` and `type`. The
         /// template has to lie below the directory that contains the brand, at
         /// most 4 levels deep.
         /// Required for the invoice template.
@@ -284,8 +290,8 @@ fn check(
 
     // A fixed timestamp: a template that only renders with a live one is a
     // defect, and this is where it surfaces. Only the page is checked here --
-    // publishing also checks what the example request asks for, such as the
-    // invoice data and its XML.
+    // publishing also checks what `template.json` asks for, such as the invoice
+    // data and its XML.
     let job = Job {
         files,
         data,
@@ -571,7 +577,7 @@ pub(crate) enum Starter {
 pub(crate) type StarterFile = (&'static str, &'static [u8]);
 
 /// Bundles one built-in template. Paths are relative to the template directory.
-/// `template.json` is missing, because `init` generates it.
+/// `minimal` has no `template.json`, because `init` generates it for a brand.
 ///
 /// The literal `__data/request.json` duplicates [`REQUEST`] because `concat!`
 /// only takes literals. The test below pins them together.
@@ -597,6 +603,7 @@ const INVOICE: &[StarterFile] = starter!(
     "format.typ",
     "layout.typ",
     "main.typ",
+    "template.json",
 );
 
 impl Starter {
@@ -684,10 +691,12 @@ fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>
                 .into_bytes();
         }
 
-        files.push((
-            TEMPLATE,
-            format!("{{\n  \"brand\": {path}\n}}\n").into_bytes(),
-        ));
+        if matches!(template, Starter::Minimal) {
+            files.push((
+                TEMPLATE,
+                format!("{{\n  \"brand\": {path}\n}}\n").into_bytes(),
+            ));
+        }
     }
 
     if write_files(directory, &files) != ExitCode::SUCCESS {

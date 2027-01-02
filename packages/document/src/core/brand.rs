@@ -1,4 +1,5 @@
-//! The identity and the logo, shared by several templates.
+//! The identity and the logo, shared by several templates, and the settings of a
+//! template, which name them and the kind of document it produces.
 
 use std::{
     collections::BTreeMap,
@@ -12,6 +13,7 @@ use crate::core::{
     engine::is_svg,
     files::{DATA, Files, FilesError, VirtualPath, collect},
     invoice::Identity,
+    profile::Profile,
 };
 
 pub const IDENTITY: &str = "identity.json";
@@ -26,16 +28,44 @@ pub const TEMPLATE: &str = "template.json";
 /// keeps these paths for the life of the worker.
 const MAX_LEVELS: usize = 4;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    /// Without `deserialize_with`, `null` would mean the same as no brand.
-    #[serde(default, deserialize_with = "not_null")]
-    brand: Option<String>,
+/// What kind of document a template produces.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DocumentKind {
+    Invoice,
 }
 
-fn not_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+/// The content of `template.json`.
+///
+/// Without `deserialize_with`, `null` would mean the same as a missing setting.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    #[serde(default, deserialize_with = "not_null")]
+    brand: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    profile: Option<Profile>,
+    /// Without a type, the template produces a plain document.
+    #[serde(default, deserialize_with = "not_null", rename = "type")]
+    kind: Option<DocumentKind>,
+}
+
+impl Settings {
+    /// Checks which setting needs which, and reports the first problem.
+    fn check(self) -> Result<Self, &'static str> {
+        match (self.kind, self.profile, &self.brand) {
+            (Some(DocumentKind::Invoice), None, _) => Err("`type` needs `profile`"),
+            (Some(DocumentKind::Invoice), _, None) => Err("`type` needs `brand`"),
+            (None, Some(_), _) => Err("`profile` needs `type`"),
+            _ => Ok(self),
+        }
+    }
+}
+
+fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Resolves `.` and `..` by name alone, without a file system. A `..` that leads
@@ -108,17 +138,35 @@ impl Files {
         Ok(files)
     }
 
-    /// The path in `template.json`, as it is written there.
-    pub(super) fn declared_brand(&self) -> Result<Option<String>, FilesError> {
+    /// The checked content of `template.json`, or the default without the file.
+    fn settings(&self) -> Result<Settings, FilesError> {
         let path = self.beside_entrypoint(TEMPLATE);
 
-        self.content.get(&path).map_or(Ok(None), |bytes| {
-            // A derived struct also accepts an array, so the object is checked first.
-            serde_json::from_slice::<serde_json::Map<_, _>>(bytes)
-                .and_then(|_| serde_json::from_slice::<Settings>(bytes))
-                .map(|settings| settings.brand)
-                .map_err(|error| invalid(Path::new(&path), error.to_string()))
-        })
+        self.content
+            .get(&path)
+            .map_or(Ok(Settings::default()), |bytes| {
+                // A derived struct also accepts an array, so the object is checked first.
+                serde_json::from_slice::<serde_json::Map<_, _>>(bytes)
+                    .and_then(|_| serde_json::from_slice::<Settings>(bytes))
+                    .map_err(|error| error.to_string())
+                    .and_then(|settings| settings.check().map_err(ToOwned::to_owned))
+                    .map_err(|problem| invalid(Path::new(&path), problem))
+            })
+    }
+
+    /// The path in `template.json`, as it is written there.
+    pub(super) fn declared_brand(&self) -> Result<Option<String>, FilesError> {
+        Ok(self.settings()?.brand)
+    }
+
+    /// The profile of the invoices the template produces, or `None` if it
+    /// produces plain documents. A template with a profile also names a brand.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Brand`] for an invalid `template.json`.
+    pub fn invoice_profile(&self) -> Result<Option<Profile>, FilesError> {
+        Ok(self.settings()?.profile)
     }
 
     /// The path of the brand, relative to the template directory, such as
@@ -383,6 +431,12 @@ mod tests {
             r#"{"brands":"../brand"}"#,
             r#"{"brand":null}"#,
             r#"{"brand":1}"#,
+            r#"{"brand":"../brand","profile":"basic","type":"letter"}"#,
+            r#"{"brand":"../brand","profile":"basic","type":null}"#,
+            r#"{"brand":"../brand","profile":"extended","type":"invoice"}"#,
+            r#"{"brand":"../brand","profile":null,"type":"invoice"}"#,
+            r#"{"profile":null}"#,
+            r#"{"type":null}"#,
             "[]",
             r#"["../brand"]"#,
             "{ nope",
@@ -393,6 +447,59 @@ mod tests {
                 .to_string();
 
             assert!(error.starts_with("`template.json`: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn refuses_settings_that_miss_another() {
+        for (settings, problem) in [
+            (r#"{"type":"invoice"}"#, "`type` needs `profile`"),
+            (
+                r#"{"brand":"../brand","type":"invoice"}"#,
+                "`type` needs `profile`",
+            ),
+            (
+                r#"{"profile":"basic","type":"invoice"}"#,
+                "`type` needs `brand`",
+            ),
+            (r#"{"profile":"basic"}"#, "`profile` needs `type`"),
+            (
+                r#"{"brand":"../brand","profile":"basic"}"#,
+                "`profile` needs `type`",
+            ),
+        ] {
+            let error = template("main.typ", settings)
+                .invoice_profile()
+                .expect_err("a setting is missing")
+                .to_string();
+
+            assert_eq!(error, format!("`template.json`: {problem}"), "{settings}");
+        }
+    }
+
+    #[test]
+    fn reads_the_profile_of_an_invoice_template() {
+        for (settings, profile) in [
+            (
+                r#"{"brand":"../brand","profile":"minimum","type":"invoice"}"#,
+                Some(Profile::Minimum),
+            ),
+            (
+                r#"{"brand":"../brand","profile":"basic","type":"invoice"}"#,
+                Some(Profile::Basic),
+            ),
+            (
+                r#"{"brand":"../brand","profile":"en16931","type":"invoice"}"#,
+                Some(Profile::En16931),
+            ),
+            (r#"{"brand":"../brand"}"#, None),
+            ("{}", None),
+        ] {
+            let found = template("main.typ", settings)
+                .invoice_profile()
+                .expect("the settings are valid");
+
+            assert_eq!(found, profile, "{settings}");
         }
     }
 }

@@ -1,3 +1,5 @@
 {
-  "brand": "../../brand"
+  "brand": "../../brand",
+  "profile": "en16931",
+  "type": "invoice"
 }
