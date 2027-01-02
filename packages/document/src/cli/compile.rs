@@ -101,9 +101,7 @@ async fn run_async(
             eprintln!("warning: {warning}");
         }
 
-        // By default never beside the entrypoint: the bundle is read from that
-        // directory, so an earlier compile would end up published as part of the
-        // template.
+        // Without `output`, the file goes into the current directory.
         let output = match language {
             Some(language) => output
                 .as_deref()

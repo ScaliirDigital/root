@@ -571,6 +571,31 @@ fn hash_ignores_the_example_data() {
 }
 
 #[test]
+fn hash_is_the_same_with_and_without_compile() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "brand");
+
+    let [plain, compiled] = [("plain", false), ("compiled", true)].map(|(name, compile)| {
+        let directory = temp.path().join(name);
+        let mut init = init_invoice(&directory, &brand);
+
+        if compile {
+            init.arg("--compile");
+        }
+
+        assert_success(&run(&mut init));
+        assert_eq!(has_pdf(&directory), compile);
+
+        let output = run(document().args(["template", "hash"]).arg(&directory));
+
+        assert_success(&output);
+        stdout(&output)
+    });
+
+    assert_eq!(plain, compiled);
+}
+
+#[test]
 fn hash_fails_for_a_missing_bundle() {
     let temp = temp();
 

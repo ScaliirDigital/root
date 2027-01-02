@@ -6,6 +6,7 @@
 //! that never reaches a worker, a PDF that comes back as an error body.
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::Read,
     net::{TcpListener, TcpStream},
@@ -16,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use tempfile::TempDir;
 
 const EXE: &str = env!("CARGO_BIN_EXE_document");
@@ -1088,47 +1090,47 @@ fn invalid_settings_are_refused_at_publish() {
     let _brand = publish_sample_brand(&service, "acme");
 
     for (settings, additional, problem) in [
-        (r#"{"brand":"/brand"}"#, "a.txt", MISPLACED),
-        (r#"{"brand":"brand"}"#, "a.txt", MISPLACED),
+        (r#"{"brand":"/brand"}"#, "a.typ", MISPLACED),
+        (r#"{"brand":"brand"}"#, "a.typ", MISPLACED),
         (
             r#"{"brands":"../../brand"}"#,
-            "a.txt",
+            "a.typ",
             "unknown field `brands`",
         ),
         (
             r#"{"brand":"../../brand","profile":"basic","type":"letter"}"#,
-            "a.txt",
+            "a.typ",
             "unknown variant `letter`, expected `invoice`",
         ),
         (
             r#"{"brand":"../../brand","profile":"extended","type":"invoice"}"#,
-            "a.txt",
+            "a.typ",
             "unknown variant `extended`, expected one of `minimum`, `basic`, `en16931`",
         ),
         (
             r#"{"brand":"../../brand","type":"invoice"}"#,
-            "a.txt",
+            "a.typ",
             "`type` needs `profile`",
         ),
         (
             r#"{"profile":"basic","type":"invoice"}"#,
-            "a.txt",
+            "a.typ",
             "`type` needs `brand`",
         ),
         (
             r#"{"brand":"../../brand","profile":"basic"}"#,
-            "a.txt",
+            "a.typ",
             "`profile` needs `type`",
         ),
         (
             r#"{"languages":"de"}"#,
-            "a.txt",
+            "a.typ",
             "invalid type: string \"de\", expected a sequence",
         ),
-        (r#"{"languages":[]}"#, "a.txt", LANGUAGES),
-        (r#"{"languages":["de","de"]}"#, "a.txt", LANGUAGES),
-        (r#"{"languages":["DE"]}"#, "a.txt", LANGUAGES),
-        (r#"{"languages":["deu"]}"#, "a.txt", LANGUAGES),
+        (r#"{"languages":[]}"#, "a.typ", LANGUAGES),
+        (r#"{"languages":["de","de"]}"#, "a.typ", LANGUAGES),
+        (r#"{"languages":["DE"]}"#, "a.typ", LANGUAGES),
+        (r#"{"languages":["deu"]}"#, "a.typ", LANGUAGES),
         (
             r#"{"brand":"../../brand"}"#,
             "src/__data/request.json",
@@ -1316,6 +1318,254 @@ fn example_data_among_the_files_is_rejected() {
     }
 
     assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+#[test]
+fn a_file_that_cannot_be_part_of_a_template_is_rejected() {
+    let service = Service::start();
+
+    for path in ["/render", "/templates/example"] {
+        for file in ["archive.zip", "photo.PNG", "assets/main.TYP", "LICENSE"] {
+            let form = reqwest::blocking::multipart::Form::new()
+                .text("data", "{}")
+                .part("file", file_part("main.typ", TRIVIAL))
+                .part("file", file_part(file, ""));
+            let response = post_multipart(&service, path, form);
+
+            assert_eq!(response.status(), 400, "{path}: {file}");
+            assert_eq!(
+                response
+                    .json::<serde_json::Value>()
+                    .expect("the response is not JSON"),
+                serde_json::json!({
+                    "errors": [format!(
+                        "`{file}` is not part of a template: \
+                         a file name must end in `.gif`, `.jpeg`, `.jpg`, `.json`, \
+                         `.png`, `.svg`, `.typ` or `.webp`"
+                    )]
+                }),
+                "{path}: {file}"
+            );
+        }
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+/// Two IDs, because publishing identical content under one ID returns the
+/// existing manifest instead of writing a new one.
+#[test]
+fn only_the_files_of_the_template_are_published() {
+    let service = Service::start();
+    let temp = tempfile::tempdir().expect("failed to create template directory");
+    let directory = temp.path();
+
+    fs::write(
+        directory.join("main.typ"),
+        r#"#image("seal.svg")
+#context [#measure(image("seal.svg")).width]"#,
+    )
+    .expect("failed to write template");
+    fs::write(
+        directory.join("seal.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48"/></svg>"#,
+    )
+    .expect("failed to write image");
+    assert_success(&publish(&service, "without", directory, None));
+
+    for name in [
+        "notes.txt",
+        "archive.zip",
+        "photo.PNG",
+        "LICENSE",
+        "main.pdf",
+    ] {
+        fs::write(directory.join(name), "no part of the template").expect("failed to write file");
+    }
+
+    assert_success(&run(Command::new(EXE)
+        .args(["template", "check"])
+        .arg(directory)));
+    assert_success(&publish(&service, "with", directory, None));
+
+    let [without, with] =
+        ["without", "with"].map(|id| get_json(&service, &format!("/templates/{id}/1")));
+
+    for manifest in [&without, &with] {
+        let files = manifest["files"].as_object().expect("no files");
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["main.typ", "seal.svg"]);
+    }
+
+    assert!(with["content_hash"].is_string());
+    assert_eq!(with["content_hash"], without["content_hash"]);
+
+    let response = render(&service, "with", &serde_json::json!({}));
+    assert_eq!(response.status(), 200);
+
+    let page = lopdf::Document::load_mem(&response.bytes().expect("no body"))
+        .expect("the response is not a pdf")
+        .extract_text(&[1])
+        .expect("failed to extract text");
+    assert!(page.contains("36pt"), "unexpected page: {page}");
+}
+
+/// Each image has its own width, which identifies it in the PDF.
+#[test]
+fn raster_images_are_published_and_rendered() {
+    let service = Service::start();
+    let temp = tempfile::tempdir().expect("failed to create template directory");
+    let directory = temp.path();
+
+    fs::write(
+        directory.join("main.typ"),
+        r#"#for ending in ("gif", "jpeg", "jpg", "png", "webp") { image("photo." + ending) }"#,
+    )
+    .expect("failed to write template");
+
+    for (name, image) in [
+        // 1 pixel wide
+        (
+            "photo.gif",
+            "R0lGODlhAQACAIAAAAAAAP///ywAAAAAAQACAAACAgRRADs=",
+        ),
+        // 2 pixels wide
+        (
+            "photo.jpeg",
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAACAAIBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k=",
+        ),
+        // 3 pixels wide
+        (
+            "photo.jpg",
+            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAACAAMBAREA/8QAJgABAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwA//9k=",
+        ),
+        // 4 pixels wide
+        (
+            "photo.png",
+            "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACAQAAAABX00DOAAAADElEQVR42mNgYGAAAAAEAAHI6uv5AAAAAElFTkSuQmCC",
+        ),
+        // 5 pixels wide
+        ("photo.webp", "UklGRhYAAABXRUJQVlA4TAkAAAAvBEAAAIiI/gcA"),
+    ] {
+        let image = BASE64_STANDARD.decode(image).expect("invalid base64");
+        fs::write(directory.join(name), image).expect("failed to write image");
+    }
+
+    assert_success(&publish(&service, "example", directory, None));
+
+    let manifest = get_json(&service, "/templates/example/1");
+    let files = manifest["files"].as_object().expect("no files");
+    assert_eq!(
+        files.keys().collect::<Vec<_>>(),
+        [
+            "main.typ",
+            "photo.gif",
+            "photo.jpeg",
+            "photo.jpg",
+            "photo.png",
+            "photo.webp",
+        ]
+    );
+
+    let response = render(&service, "example", &serde_json::json!({}));
+    assert_eq!(response.status(), 200);
+
+    let pdf = lopdf::Document::load_mem(&response.bytes().expect("no body"))
+        .expect("the response is not a pdf");
+    let widths: BTreeSet<_> = pdf
+        .objects
+        .values()
+        .filter_map(|object| object.as_stream().ok())
+        .filter(|stream| {
+            stream
+                .dict
+                .get(b"Subtype")
+                .and_then(lopdf::Object::as_name)
+                .is_ok_and(|subtype| subtype == b"Image")
+        })
+        .map(|stream| {
+            stream
+                .dict
+                .get(b"Width")
+                .and_then(lopdf::Object::as_i64)
+                .expect("the image has no width")
+        })
+        .collect();
+
+    assert_eq!(widths, BTreeSet::from([1, 2, 3, 4, 5]));
+}
+
+#[test]
+fn a_left_out_file_is_reported_as_missing() {
+    let service = Service::start();
+    let temp = tempfile::tempdir().expect("failed to create template directory");
+
+    fs::write(temp.path().join("main.typ"), r#"#read("notes.txt")"#)
+        .expect("failed to write template");
+    fs::write(temp.path().join("notes.txt"), "Notes").expect("failed to write notes");
+
+    let check = run(Command::new(EXE)
+        .args(["template", "check"])
+        .arg(temp.path()));
+
+    for output in [check, publish(&service, "example", temp.path(), None)] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("file not found (searched at notes.txt)"),
+            "unexpected error: {stderr}"
+        );
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+#[test]
+fn built_in_templates_are_published_with_exactly_their_files() {
+    let service = Service::start();
+    let temp = tempfile::tempdir().expect("failed to create template directory");
+    let brand_directory = temp.path().join("brand");
+
+    assert_success(&run(Command::new(EXE)
+        .args(["brand", "init"])
+        .arg(&brand_directory)));
+    assert_success(&brand(
+        &service,
+        &["publish", "acme", path_str(&brand_directory)],
+    ));
+
+    for (name, publish_args, expected) in [
+        ("minimal", &[][..], &["main.typ"][..]),
+        (
+            "invoice",
+            &["--brand", "acme@1"],
+            &[
+                "format.typ",
+                "lang/de.json",
+                "lang/en.json",
+                "layout.typ",
+                "main.typ",
+                "template.json",
+            ],
+        ),
+    ] {
+        let directory = temp.path().join(name);
+        let mut init = Command::new(EXE);
+        init.args(["template", "init"])
+            .arg(&directory)
+            .args(["--template", name, "--compile"]);
+
+        if name == "invoice" {
+            init.arg("--brand").arg(&brand_directory);
+        }
+
+        assert_success(&run(&mut init));
+        assert_success(&publish_with(&service, name, &directory, publish_args));
+
+        let manifest = get_json(&service, &format!("/templates/{name}/1"));
+        let files = manifest["files"].as_object().expect("no files");
+        assert_eq!(files.keys().collect::<Vec<_>>(), expected, "{name}");
+    }
 }
 
 /// Two IDs, because publishing identical content under one ID returns the
