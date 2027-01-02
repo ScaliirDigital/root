@@ -17,7 +17,10 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::core::{engine::RenderOptions, files::Files};
+use crate::core::{
+    engine::RenderOptions,
+    files::{Data, Files},
+};
 
 /// Upper bound on a single frame. Guards against a corrupted length header
 /// turning into a multi-gigabyte allocation.
@@ -28,9 +31,9 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 pub struct Job {
     pub files: Files,
 
-    /// `None` means no input is passed to the compiler at all -- not an empty
-    /// object. A template's own fallback only runs when `sys.inputs` is unset.
-    pub data: Option<serde_json::Value>,
+    /// What the template reads in place of its example data. Empty if there is
+    /// none, so a template always finds the file.
+    pub data: Data,
 
     /// Machine-readable data to attach to the PDF, for standards that pair a
     /// human-readable document with a structured mirror of it -- `ZUGFeRD` and

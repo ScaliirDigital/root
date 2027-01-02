@@ -192,7 +192,7 @@ fn the_starter_template_passes() {
     let directory = init_template(temp.path(), "minimal");
 
     assert!(directory.join("main.typ").is_file());
-    assert!(directory.join("__data/request.json").is_file());
+    assert!(directory.join("example/data.json").is_file());
 
     let check = run(document().args(["template", "check"]).arg(&directory));
 
@@ -260,14 +260,14 @@ fn init_fails_when_parent_is_a_file() {
     assert_failure(&output);
 }
 
-/// `__data/` cannot be created when a file already sits at that name.
+/// `example/` cannot be created when a file already sits at that name.
 #[test]
-fn init_fails_when_the_data_directory_is_blocked() {
+fn init_fails_when_the_example_directory_is_blocked() {
     let temp = temp();
-    let directory = temp.path().join("blocked-data");
+    let directory = temp.path().join("blocked-example");
 
     fs::create_dir(&directory).expect("failed to create directory");
-    fs::write(directory.join("__data"), b"not a directory").expect("failed to block __data");
+    fs::write(directory.join("example"), b"not a directory").expect("failed to block example");
 
     let output = run(document().args(["template", "init"]).arg(&directory));
 
@@ -280,7 +280,7 @@ fn init_fails_when_a_target_file_is_a_directory() {
     let temp = temp();
     let directory = temp.path().join("blocked-file");
 
-    fs::create_dir_all(directory.join("__data/request.json")).expect("failed to block the target");
+    fs::create_dir_all(directory.join("example/data.json")).expect("failed to block the target");
 
     let output = run(document().args(["template", "init"]).arg(&directory));
 
@@ -354,32 +354,132 @@ fn a_missing_entrypoint_fails() {
 }
 
 #[test]
-fn a_missing_request_fails() {
-    let temp = temp();
-    let directory = init_template(temp.path(), "missing-request");
-
-    fs::remove_file(directory.join("__data/request.json")).expect("failed to remove request");
-
-    let output = run(document().args(["template", "check"]).arg(&directory));
-
-    assert_failure(&output);
-    assert!(stderr(&output).contains("error: `__data/request.json`: "));
-}
-
-#[test]
-fn malformed_request_json_fails() {
+fn malformed_example_data_fails() {
     let temp = temp();
     let directory = init_template(temp.path(), "invalid-json");
 
     fs::write(
-        directory.join("__data/request.json"),
+        directory.join("example/data.json"),
         b"{ definitely not json",
     )
-    .expect("failed to corrupt request");
+    .expect("failed to corrupt example data");
 
     let output = run(document().args(["template", "check"]).arg(&directory));
 
     assert_failure(&output);
+}
+
+/// A template that reads no data needs no example, and one that does still finds
+/// the file.
+#[test]
+fn check_treats_missing_example_data_as_an_empty_object() {
+    let temp = temp();
+    let directory = init_template(temp.path(), "no-example");
+
+    fs::remove_dir_all(directory.join("example")).expect("failed to remove example data");
+    fs::write(
+        directory.join("main.typ"),
+        r#"#assert.eq(json("example/data.json"), (:))"#,
+    )
+    .expect("failed to write template");
+
+    assert_success(&run(document().args(["template", "check"]).arg(&directory)));
+}
+
+#[test]
+fn check_refuses_an_invalid_or_missing_data_file() {
+    let temp = temp();
+    let directory = init_template(temp.path(), "data-file");
+    let data = temp.path().join("custom.json");
+
+    for (content, problem) in [
+        (None, "custom.json`: "),
+        (
+            Some(r#"{"lang":"de"}"#),
+            "custom.json`: `lang` is reserved at the top level",
+        ),
+        (Some("[]"), "custom.json`: invalid type: sequence"),
+    ] {
+        if let Some(content) = content {
+            fs::write(&data, content).expect("failed to write data");
+        }
+
+        let output = run(document()
+            .args(["template", "check"])
+            .arg(&directory)
+            .arg("--data")
+            .arg(&data));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains(problem), "{}", stderr(&output));
+    }
+}
+
+#[test]
+fn a_reserved_name_in_the_example_is_refused_by_every_command() {
+    let temp = temp();
+    let template = init_template(temp.path(), "reserved-name");
+    let valid = temp.path().join("valid.json");
+
+    fs::copy(template.join("example/data.json"), &valid).expect("failed to copy example data");
+
+    for name in ["archival", "brand", "lang"] {
+        fs::write(
+            template.join("example/data.json"),
+            serde_json::json!({ name: "text" }).to_string(),
+        )
+        .expect("failed to write example data");
+
+        let mut commands = template_commands(&template);
+
+        // Other data does not hide the invalid example.
+        let mut check = document();
+        check
+            .args(["template", "check"])
+            .arg(&template)
+            .arg("--data")
+            .arg(&valid);
+        commands.push(check);
+
+        for command in &mut commands {
+            let output = run(command);
+
+            assert_failure(&output);
+            assert!(
+                stderr(&output).contains(&format!(
+                    "`example/data.json`: `{name}` is reserved at the top level"
+                )),
+                "{command:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_in_the_reserved_directory_is_refused_by_every_command() {
+    for path in ["__data/request.json", "components/__data/request.json"] {
+        let temp = temp();
+        let template = init_template(temp.path(), "reserved-directory");
+        let file = template.join(path);
+
+        fs::create_dir_all(file.parent().expect("no parent directory"))
+            .expect("failed to create reserved directory");
+        fs::write(&file, b"{}").expect("failed to write reserved file");
+
+        for command in &mut template_commands(&template) {
+            let output = run(command);
+
+            assert_failure(&output);
+            assert!(
+                stderr(&output).contains(&format!(
+                    "`{path}` lies in `__data`, which is reserved for `document`"
+                )),
+                "{command:?}: {}",
+                stderr(&output)
+            );
+        }
+    }
 }
 
 #[test]
@@ -405,7 +505,7 @@ fn check_accepts_explicit_data() {
     let directory = init_template(temp.path(), "explicit-data");
     let data = temp.path().join("custom.json");
 
-    fs::copy(directory.join("__data/request.json"), &data).expect("failed to copy request");
+    fs::copy(directory.join("example/data.json"), &data).expect("failed to copy example data");
 
     let output = run(document()
         .args(["template", "check"])
@@ -451,6 +551,23 @@ fn hash_prints_a_content_hash() {
 
     assert_ne!(hash, "");
     assert!(!hash.contains(char::is_whitespace));
+}
+
+#[test]
+fn hash_ignores_the_example_data() {
+    let temp = temp();
+    let directory = init_template(temp.path(), "hash");
+    let hash = || {
+        let output = run(document().args(["template", "hash"]).arg(&directory));
+
+        assert_success(&output);
+        stdout(&output)
+    };
+
+    let with_example = hash();
+    fs::remove_dir_all(directory.join("example")).expect("failed to remove example data");
+
+    assert_eq!(hash(), with_example);
 }
 
 #[test]
@@ -592,11 +709,12 @@ fn publish_fails_when_the_server_cannot_be_reached() {
 }
 
 #[test]
-fn publish_rejects_malformed_request_json() {
+fn publish_rejects_malformed_example_data() {
     let temp = temp();
     let directory = init_template(temp.path(), "publish-json");
 
-    fs::write(directory.join("__data/request.json"), b"{ nope").expect("failed to corrupt request");
+    fs::write(directory.join("example/data.json"), b"{ nope")
+        .expect("failed to corrupt example data");
 
     let output = run(document()
         .args(["template", "publish", "invoice"])
@@ -628,7 +746,7 @@ fn publish_accepts_explicit_data() {
     let directory = init_template(temp.path(), "publish-explicit-data");
     let data = temp.path().join("custom.json");
 
-    fs::copy(directory.join("__data/request.json"), &data).expect("failed to copy request");
+    fs::copy(directory.join("example/data.json"), &data).expect("failed to copy example data");
 
     let server = server(
         "200 OK",
@@ -860,11 +978,12 @@ fn compile_fails_for_a_missing_input() {
 }
 
 #[test]
-fn compile_rejects_malformed_request_json() {
+fn compile_rejects_malformed_example_data() {
     let temp = temp();
     let directory = init_template(temp.path(), "compile-json");
 
-    fs::write(directory.join("__data/request.json"), b"{ nope").expect("failed to corrupt request");
+    fs::write(directory.join("example/data.json"), b"{ nope")
+        .expect("failed to corrupt example data");
 
     let output = run(document().arg("compile").arg(directory.join("main.typ")));
 
@@ -926,22 +1045,26 @@ fn compile_fails_for_a_missing_directory() {
     assert_failure(&output);
 }
 
+#[cfg(unix)]
 #[test]
-fn compile_fails_when_the_request_is_unreadable() {
-    let temp = temp();
-    let directory = init_template(temp.path(), "unreadable-request");
-    let path = directory.join("__data/request.json");
+fn compile_fails_when_the_example_data_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
 
-    fs::remove_file(&path).expect("failed to remove request");
-    fs::create_dir(&path).expect("failed to create a directory in its place");
+    let temp = temp();
+    let directory = init_template(temp.path(), "unreadable-example");
+    let path = directory.join("example/data.json");
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
+        .expect("failed to drop permissions");
 
     let output = run(document().arg("compile").arg(directory.join("main.typ")));
 
     assert_failure(&output);
+    assert!(stderr(&output).contains("data.json` could not be read"));
 }
 
 #[test]
-fn compile_works_without_request_data() {
+fn compile_works_without_example_data() {
     let temp = temp();
     let directory = temp.path().join("no-data");
 
@@ -1158,20 +1281,24 @@ fn check_rejects_a_non_utf8_source_file() {
     assert_failure(&output);
 }
 
+#[cfg(unix)]
 #[test]
-fn publish_fails_when_the_request_is_unreadable() {
+fn publish_fails_when_the_example_data_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = temp();
     let directory = init_template(temp.path(), "publish-unreadable");
-    let path = directory.join("__data/request.json");
+    let path = directory.join("example/data.json");
 
-    fs::remove_file(&path).expect("failed to remove request");
-    fs::create_dir(&path).expect("failed to create a directory in its place");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000))
+        .expect("failed to drop permissions");
 
     let output = run(document()
         .args(["template", "publish", "invoice"])
         .arg(&directory));
 
     assert_failure(&output);
+    assert!(stderr(&output).contains("data.json` could not be read"));
 }
 
 #[test]
@@ -1439,9 +1566,9 @@ fn init_names_the_brand_only_in_the_entrypoint_and_the_settings() {
         assert_eq!(
             files.keys().map(|path| path_str(path)).collect::<Vec<_>>(),
             [
-                "__data/request.json",
                 "de.json",
                 "en.json",
+                "example/data.json",
                 "format.typ",
                 "layout.typ",
                 "main.typ",
@@ -1472,6 +1599,28 @@ fn the_invoice_layout_and_formatters_read_no_files() {
             assert!(!source.contains(access), "{name} contains `{access}`");
         }
     }
+}
+
+/// The template reads plain data, not a request around it.
+#[test]
+fn only_the_invoice_entrypoint_reads_the_example_data() {
+    let mut reading = Vec::new();
+
+    for (path, content) in repository_invoice() {
+        let name = path.display().to_string();
+        let content = String::from_utf8(content).expect("a template file is not utf-8");
+
+        for term in ["request", "__data"] {
+            assert!(!name.contains(term), "{name} contains `{term}`");
+            assert!(!content.contains(term), "{name} contains `{term}`");
+        }
+
+        if content.contains("example/data.json") {
+            reading.push(name);
+        }
+    }
+
+    assert_eq!(reading, ["main.typ"]);
 }
 
 /// `document` attaches the XML itself, so nothing may suggest code for it, or a
@@ -1732,8 +1881,7 @@ fn init_brand(parent: &Path, name: &str) -> PathBuf {
 fn branded_template(parent: &Path) -> PathBuf {
     let directory = parent.join("documents/sales/invoice");
 
-    fs::create_dir_all(directory.join("__data")).expect("failed to create template");
-    fs::write(directory.join("__data/request.json"), b"{}").expect("failed to write request");
+    fs::create_dir_all(&directory).expect("failed to create template");
     fs::write(
         directory.join("main.typ"),
         "#json(\"../../brand/identity.json\").business.name\n#image(\"../../brand/logo.svg\")",
@@ -2198,15 +2346,12 @@ fn check_reads_the_brand_and_the_data_of_a_nested_entrypoint() {
 
     init_brand(temp.path(), "documents/brand");
     init_brand(&template, "brand");
-    fs::create_dir_all(source.join("__data")).expect("failed to create template");
-    fs::write(
-        source.join("__data/request.json"),
-        r#"{"data":{"title":"Nested"}}"#,
-    )
-    .expect("failed to write request");
+    fs::create_dir_all(source.join("example")).expect("failed to create template");
+    fs::write(source.join("example/data.json"), r#"{"title":"Nested"}"#)
+        .expect("failed to write example data");
     fs::write(
         source.join("main.typ"),
-        "#json(\"__data/request.json\").data.title\n#image(\"../../brand/logo.svg\")",
+        "#json(\"example/data.json\").title\n#image(\"../../brand/logo.svg\")",
     )
     .expect("failed to write template");
 

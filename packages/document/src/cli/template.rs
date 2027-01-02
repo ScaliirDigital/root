@@ -7,9 +7,7 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::{
     cli::styles,
-    core::{
-        CompileError, Files, Job, Limits, REQUEST, RenderOptions, TEMPLATE, brand_from, compile,
-    },
+    core::{CompileError, Files, Job, Limits, RenderOptions, TEMPLATE, brand_from, compile},
     storage::parse_id,
 };
 
@@ -26,9 +24,9 @@ pub(crate) enum Command {
     /// Validate a local template directory.
     ///
     /// By convention, the directory contains `main.typ` as its entrypoint,
-    /// `__data/request.json` as its example request, and `template.json` if it
-    /// reads a brand or produces invoices. It may contain assets and nested
-    /// component directories.
+    /// `example/data.json` as its example data, and `template.json` if it reads a
+    /// brand or produces invoices. It may contain assets and nested component
+    /// directories.
     ///
     /// Only the page is rendered. The data of an invoice is first checked at
     /// publish.
@@ -47,9 +45,10 @@ Examples:
         #[arg(long, default_value = "main.typ")]
         entrypoint: PathBuf,
 
-        /// Example render request, relative to the current directory.
+        /// Example data, relative to the current directory.
         ///
-        /// Defaults to `__data/request.json` beside the entrypoint.
+        /// Defaults to `example/data.json` beside the entrypoint, or to an empty
+        /// object without that file.
         #[arg(long)]
         data: Option<PathBuf>,
 
@@ -61,9 +60,9 @@ Examples:
     /// Publish a local template directory as a new immutable version.
     ///
     /// All files below the directory are uploaded while preserving their
-    /// relative paths. The server stores them only if the example request
-    /// renders. For a template with the type `invoice`, its data must also be a
-    /// valid invoice.
+    /// relative paths. The server stores them only if they render with the
+    /// example data, which is not stored. For a template with the type `invoice`,
+    /// the data must also be a valid invoice.
     #[command(after_help = "\
 Examples:
   document template publish invoice ./documents/invoice
@@ -87,16 +86,17 @@ Examples:
         #[arg(long, default_value = "main.typ")]
         entrypoint: PathBuf,
 
-        /// Example render request, relative to the current directory.
+        /// Example data, relative to the current directory.
         ///
-        /// Defaults to `__data/request.json` beside the entrypoint.
+        /// Defaults to `example/data.json` beside the entrypoint, or to an empty
+        /// object without that file.
         #[arg(long)]
         data: Option<PathBuf>,
 
         /// Published brand for the validation.
         ///
-        /// Replaces a brand named in the example request. It is not stored with
-        /// the template.
+        /// Required if `template.json` names a brand. It is not stored with the
+        /// template.
         #[arg(long, value_name = "ID@VERSION", value_parser = parse_brand)]
         brand: Option<(String, u32)>,
     },
@@ -244,14 +244,14 @@ fn parse_brand(value: &str) -> Result<(String, u32), String> {
     Ok((parse_id(id)?, version))
 }
 
-/// Compiles a bundle against its fixture without touching a server.
+/// Compiles a bundle against its example data without touching a server.
 ///
 /// Exit code only: this is a CI gate, and the diagnostics go to stderr where a
 /// build log already looks for them.
 fn check(
     directory: &Path,
     entrypoint: &Path,
-    fixture: Option<&Path>,
+    data: Option<&Path>,
     brand: Option<&Path>,
 ) -> ExitCode {
     // The output names the template and its files without the directories above.
@@ -263,8 +263,8 @@ fn check(
         return fail("entrypoint is not valid utf-8".to_owned());
     };
 
-    let mut files = match Files::read_template(directory, entrypoint) {
-        Ok(files) => files,
+    let (mut files, data) = match Files::read_template(directory, entrypoint, data) {
+        Ok(template) => template,
         Err(error) => return fail(error.to_string()),
     };
 
@@ -275,23 +275,6 @@ fn check(
     if let Err(error) = files.add_brand(directory, brand) {
         return fail(error.to_string());
     }
-
-    // A template is validated against sample data, so this is required rather
-    // than optional: without it, "it compiles" is the only guarantee.
-    let path = fixture.map_or_else(
-        || directory.join(entrypoint).with_file_name(REQUEST),
-        Path::to_path_buf,
-    );
-
-    let request: serde_json::Value = match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(value) => value,
-            Err(error) => return fail(format!("`{}`: {error}", path.display())),
-        },
-        Err(error) => return fail(format!("`{}`: {error}", path.display())),
-    };
-
-    let data = request.get("data").cloned();
 
     // A fixed timestamp: a template that only renders with a live one is a
     // defect, and this is where it surfaces. Only the page is checked here --
@@ -351,8 +334,8 @@ fn hash(directory: &Path, entrypoint: &Path) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    match Files::read_template(directory, entrypoint) {
-        Ok(files) => {
+    match Files::read_template(directory, entrypoint, None) {
+        Ok((files, _)) => {
             println!("{}", files.hash());
             ExitCode::SUCCESS
         }
@@ -384,7 +367,7 @@ pub(crate) fn broken(directory: &Path, errors: &[String], warnings: &[String]) -
     ExitCode::FAILURE
 }
 
-/// Uploads a bundle. The server renders the example request and assigns the
+/// Uploads a bundle. The server renders the example data and assigns the
 /// version.
 ///
 /// Nothing is compiled here: the server's validation is the real render, and a
@@ -395,7 +378,7 @@ fn publish(
     directory: &Path,
     server: &str,
     entrypoint: &Path,
-    fixture: Option<&Path>,
+    data: Option<&Path>,
     brand: Option<(String, u32)>,
 ) -> ExitCode {
     let Some(entrypoint) = entrypoint.to_str() else {
@@ -406,49 +389,21 @@ fn publish(
         );
     };
 
-    let files = match Files::read_template(directory, entrypoint) {
-        Ok(files) => files,
+    let (files, data) = match Files::read_template(directory, entrypoint, data) {
+        Ok(template) => template,
         Err(error) => return broken(directory, &[error.to_string()], &[]),
     };
 
-    let path = fixture.map_or_else(
-        || directory.join(entrypoint).with_file_name(REQUEST),
-        Path::to_path_buf,
-    );
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return broken(directory, &[format!("{}: {error}", path.display())], &[]);
-        }
-    };
-
-    let mut request: serde_json::Map<String, serde_json::Value> =
-        match serde_json::from_slice(&bytes) {
-            Ok(request) => request,
-            Err(error) => {
-                return broken(directory, &[format!("{}: {error}", path.display())], &[]);
-            }
-        };
-
-    // Without a brand to add, the bytes are sent as they are, so the server
-    // sees exactly what is on disk.
-    let fixture = match brand {
-        Some((id, version)) => {
-            request.insert(
-                "brand".to_owned(),
-                serde_json::json!({ "id": id, "version": version }),
-            );
-            serde_json::Value::Object(request).to_string().into_bytes()
-        }
-        None => bytes,
-    };
-
-    let form = reqwest::blocking::multipart::Form::new()
+    let mut form = reqwest::blocking::multipart::Form::new()
         .text("entrypoint", files.entrypoint.clone())
-        .part(
-            "fixture",
-            reqwest::blocking::multipart::Part::bytes(fixture).file_name(REQUEST),
+        .text("data", serde_json::Value::Object(data).to_string());
+
+    if let Some((id, version)) = brand {
+        form = form.text(
+            "brand",
+            serde_json::json!({ "id": id, "version": version }).to_string(),
         );
+    }
 
     upload("templates", template_id, directory, server, form, files)
 }
@@ -583,9 +538,6 @@ pub(crate) type StarterFile = (&'static str, &'static [u8]);
 
 /// Bundles one built-in template. Paths are relative to the template directory.
 /// `minimal` has no `template.json`, because `init` generates it for a brand.
-///
-/// The literal `__data/request.json` duplicates [`REQUEST`] because `concat!`
-/// only takes literals. The test below pins them together.
 macro_rules! starter {
     ($name:literal, $($file:literal),+ $(,)?) => {
         &[$((
@@ -598,13 +550,13 @@ macro_rules! starter {
     };
 }
 
-const MINIMAL: &[StarterFile] = starter!("minimal", "__data/request.json", "main.typ");
+const MINIMAL: &[StarterFile] = starter!("minimal", "example/data.json", "main.typ");
 
 const INVOICE: &[StarterFile] = starter!(
     "invoice",
-    "__data/request.json",
     "de.json",
     "en.json",
+    "example/data.json",
     "format.typ",
     "layout.typ",
     "main.typ",

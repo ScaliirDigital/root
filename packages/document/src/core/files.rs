@@ -87,7 +87,7 @@ impl Files {
     /// [`FilesError::MissingEntrypoint`] if the entrypoint is not part of the
     /// set, [`FilesError::IllegalPath`] for a path with an empty, `.` or `..`
     /// segment, which includes an absolute path, and [`FilesError::Reserved`]
-    /// for a path in [`DATA`].
+    /// for a path in [`RESERVED`].
     pub fn validate(&self) -> Result<(), FilesError> {
         if !self.content.contains_key(&self.entrypoint) {
             return Err(FilesError::MissingEntrypoint(self.entrypoint.clone()));
@@ -101,7 +101,11 @@ impl Files {
                 return Err(FilesError::IllegalPath(path.clone()));
             }
 
-            if path.rsplit('/').skip(1).any(|directory| directory == DATA) {
+            if path
+                .rsplit('/')
+                .skip(1)
+                .any(|directory| directory == RESERVED)
+            {
                 return Err(FilesError::Reserved(path.clone()));
             }
         }
@@ -117,6 +121,11 @@ impl Files {
         }
     }
 
+    /// The path of the example data, beside the entrypoint.
+    pub fn example_path(&self) -> VirtualPath {
+        self.beside_entrypoint(EXAMPLE)
+    }
+
     /// Reads a template directory, keyed by path relative to `root`.
     ///
     /// The counterpart to the multipart intake: both produce the same set from
@@ -124,9 +133,8 @@ impl Files {
     /// would receive. Nested paths are kept as they are, so
     /// `#import "components/header.typ"` resolves exactly as it does on disk.
     ///
-    /// Every directory named [`DATA`] is left out without reading it: those
-    /// files are injected per request, and a published copy would shadow the
-    /// real data.
+    /// Only hidden files are left out. The result also contains the example data
+    /// and files that [`Files::validate`] refuses.
     ///
     /// # Errors
     ///
@@ -144,19 +152,40 @@ impl Files {
     }
 }
 
-/// The request the host injects at render time.
+/// The example data of a template. The file lies beside the entrypoint.
 ///
-/// A template directory carries an example copy so it compiles in an editor;
-/// the bundle never does, because the real one arrives per document.
-pub const REQUEST: &str = "__data/request.json";
+/// A template reads its data from this path. On disk, the file is an ordinary
+/// example, so the template compiles in an editor. It is never published: a
+/// render puts the data of the request in its place.
+pub const EXAMPLE: &str = "example/data.json";
 
-/// The directory reserved, at every depth, for what the host injects at render
-/// time.
+/// The data of one document.
+pub type Data = serde_json::Map<String, serde_json::Value>;
+
+/// The names that control a render. They lie beside the data in a request, so
+/// the data cannot use them at the top level.
+const CONTROLS: [&str; 3] = ["archival", "brand", "lang"];
+
+/// Parses the data of one document.
 ///
-/// A template directory may carry these files so it compiles locally in an
-/// editor, but they never enter the bundle: the engine supplies them per
-/// request, and a published copy would shadow the real data.
-pub(super) const DATA: &str = "__data";
+/// # Errors
+///
+/// A description of the problem if `bytes` is not a JSON object, or if the
+/// object has a name from [`CONTROLS`] at the top level.
+pub fn parse_data(bytes: &[u8]) -> Result<Data, String> {
+    let data: Data = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+
+    match CONTROLS.iter().find(|name| data.contains_key(**name)) {
+        Some(name) => Err(format!(
+            "`{name}` is reserved at the top level: it controls the render and is not data"
+        )),
+        None => Ok(data),
+    }
+}
+
+/// The directory reserved, at every depth, for what the host generates, such as
+/// the XML of an invoice.
+pub(super) const RESERVED: &str = "__data";
 
 /// Ceilings that apply wherever a bundle enters the system -- an upload or a
 /// directory read. Defined once so the two paths cannot drift apart and start
@@ -212,10 +241,7 @@ fn collect_entries(
         }
 
         if metadata.is_dir() {
-            if name != DATA {
-                collect(root, &path, content)?;
-            }
-
+            collect(root, &path, content)?;
             continue;
         }
 
@@ -267,7 +293,7 @@ pub enum FilesError {
     MissingEntrypoint(VirtualPath),
     #[error("illegal virtual path: `{0}`")]
     IllegalPath(VirtualPath),
-    #[error("`{0}` lies in `{DATA}`, which is reserved for the data of a request")]
+    #[error("`{0}` lies in `{RESERVED}`, which is reserved for `document`")]
     Reserved(VirtualPath),
     #[error("`{path}` could not be read")]
     Unreadable {
@@ -425,15 +451,50 @@ mod tests {
     /// A published bundle must not be able to shadow what the host injects.
     #[test]
     fn rejects_the_reserved_directory_at_every_depth() {
-        for path in [REQUEST, "src/__data/request.json", "a/__data/b/c.typ"] {
+        for path in [
+            "__data/request.json",
+            "src/__data/request.json",
+            "a/__data/b/c.typ",
+        ] {
             let error = files("main.typ", &["main.typ", path])
                 .validate()
                 .expect_err("path is reserved");
 
             assert_eq!(
                 error.to_string(),
-                format!("`{path}` lies in `__data`, which is reserved for the data of a request")
+                format!("`{path}` lies in `__data`, which is reserved for `document`")
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Data
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn refuses_data_that_is_not_an_object() {
+        for data in ["", "{ nope", "null", "1", r#""text""#, "[]"] {
+            parse_data(data.as_bytes()).expect_err("the data is not an object");
+        }
+    }
+
+    #[test]
+    fn refuses_a_reserved_name_at_the_top_level_only() {
+        for name in ["archival", "brand", "lang"] {
+            let data = serde_json::json!({ "title": "Hello", name: null }).to_string();
+            let problem = parse_data(data.as_bytes()).expect_err("the name is reserved");
+
+            assert_eq!(
+                problem,
+                format!(
+                    "`{name}` is reserved at the top level: it controls the render and is not data"
+                )
+            );
+
+            let nested = serde_json::json!({ "car": { name: "text" } });
+            let data = parse_data(nested.to_string().as_bytes()).expect("the name is nested");
+
+            assert_eq!(serde_json::Value::from(data), nested);
         }
     }
 
@@ -448,23 +509,23 @@ mod tests {
         write(root.path(), "main.typ", b"= hello");
         write(root.path(), "components/header.typ", b"= header");
         write(root.path(), "strings.json", b"{}");
-        write(root.path(), REQUEST, b"{}");
-        write(root.path(), "components/__data/request.json", b"{}");
+        write(root.path(), "example/other.json", b"{}");
         write(root.path(), ".hidden", b"ignored");
         write(root.path(), ".git/config", b"ignored");
+        write(root.path(), "__data/.hidden", b"ignored");
 
         let files = Files::read_dir(root.path(), "main.typ").expect("read template directory");
 
         // Nested paths keep their shape so imports resolve as they do on disk.
         assert!(files.content.contains_key("components/header.typ"));
 
-        // Assets belong to the template; the injected request does not.
+        // Assets belong to the template, and so do other files in `example`.
         assert!(files.content.contains_key("strings.json"));
-        assert!(files.content.keys().all(|path| !path.contains(DATA)));
+        assert!(files.content.contains_key("example/other.json"));
 
         // Hidden entries are skipped, directories and all.
         assert!(!files.content.contains_key(".hidden"));
-        assert_eq!(files.content.len(), 3);
+        assert_eq!(files.content.len(), 4);
 
         files.validate().expect("a read directory is valid");
     }
@@ -520,23 +581,6 @@ mod tests {
         let error = Files::read_dir(root.path(), "main.typ").expect_err("symlinks are refused");
 
         assert!(error.to_string().contains("illegal virtual path"));
-    }
-
-    /// A link is refused wherever the directory is read, so this only passes if
-    /// `__data` is not.
-    #[cfg(unix)]
-    #[test]
-    fn does_not_read_the_reserved_directory() {
-        let root = tempfile::tempdir().expect("temporary directory");
-
-        write(root.path(), "main.typ", b"= ok");
-        write(root.path(), REQUEST, b"{}");
-        std::os::unix::fs::symlink("/etc/passwd", root.path().join("__data/link.json"))
-            .expect("create symlink");
-
-        let files = Files::read_dir(root.path(), "main.typ").expect("read template directory");
-
-        assert_eq!(files.content.len(), 1);
     }
 
     #[cfg(unix)]

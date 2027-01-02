@@ -33,10 +33,13 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 
 use crate::{
-    core::{self, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
+    core::{self, Data, Files, MAX_FILE_BYTES, MAX_FILES, RenderedDocument},
     server::runtime::ServerState,
     storage::{Id, Manifest, StorageError, Version, VersionSummary, parse_id},
 };
@@ -45,7 +48,7 @@ use crate::{
 // Multipart intake
 //
 //   curl -X POST localhost:8080/templates/example \
-//     -F 'fixture=@assets/templates/minimal/__data/request.json' \
+//     -F 'data=<assets/templates/minimal/example/data.json' \
 //     -F 'file=@assets/templates/minimal/main.typ'
 //
 // Fixed names carry the metadata, `file` repeats for content. The virtual path
@@ -121,15 +124,40 @@ impl Form {
         Ok(Self { fields, files })
     }
 
-    fn json<T: DeserializeOwned>(&self, name: &str) -> Result<T, ErrorResponse> {
-        serde_json::from_slice(self.field(name)?)
+    /// The parsed field `name`, or `None` if the form does not have it.
+    fn json<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, ErrorResponse> {
+        self.fields
+            .get(name)
+            .map(|bytes| serde_json::from_slice(bytes))
+            .transpose()
             .map_err(|error| ErrorResponse::BadRequest(format!("field `{name}`: {error}")))
     }
 
-    fn field(&self, name: &str) -> Result<&Vec<u8>, ErrorResponse> {
+    /// The parsed field `data`, or `None` if the form does not have it.
+    fn data(&self) -> Result<Option<Data>, ErrorResponse> {
         self.fields
-            .get(name)
-            .ok_or_else(|| ErrorResponse::BadRequest(format!("missing field `{name}`")))
+            .get("data")
+            .map(|bytes| core::parse_data(bytes))
+            .transpose()
+            .map_err(|problem| ErrorResponse::BadRequest(format!("field `data`: {problem}")))
+    }
+
+    /// Consumes the form into the files of a template.
+    ///
+    /// Example data among them is refused, because it would have no effect: the
+    /// data of a render takes its place.
+    fn into_template(self) -> Result<Files, ErrorResponse> {
+        let entrypoint = form_entrypoint(&self)?;
+        let files = self.into_files(entrypoint);
+        let path = files.example_path();
+
+        if files.content.contains_key(&path) {
+            return Err(ErrorResponse::BadRequest(format!(
+                "`{path}` is not part of a template: send the data in the field `data`"
+            )));
+        }
+
+        Ok(files)
     }
 
     /// Consumes the form into the file set the core renders from.
@@ -145,9 +173,10 @@ impl Form {
 // Ad hoc render
 // ---------------------------------------------------------------------------
 
+/// A template and the data of one document. Both are required.
 pub struct AdhocRequest {
     pub files: Files,
-    pub data: serde_json::Value,
+    pub data: Data,
 }
 
 impl<S: Send + Sync> FromRequest<S> for AdhocRequest {
@@ -155,12 +184,13 @@ impl<S: Send + Sync> FromRequest<S> for AdhocRequest {
 
     async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
         let form = Form::read(request).await?;
-        let entrypoint = form_entrypoint(&form)?;
-        let data = form.json("data")?;
+        let data = form
+            .data()?
+            .ok_or_else(|| ErrorResponse::BadRequest("missing field `data`".to_owned()))?;
 
         Ok(Self {
             data,
-            files: form.into_files(entrypoint),
+            files: form.into_template()?,
         })
     }
 }
@@ -178,16 +208,16 @@ pub async fn render_adhoc(
 // Publish
 // ---------------------------------------------------------------------------
 
-/// A template is uploaded together with an example render request.
+/// A template is uploaded together with what its validation renders.
 ///
-/// No fixture, no publish -- without sample data there is nothing to render a
-/// template with. It serves only the validation: the published version retains
-/// neither the request nor the brand it selects.
+/// The optional fields `data`, `brand` and `archival` serve only the validation:
+/// the published version retains none of them. Missing data means an empty
+/// object, for a template that reads none.
 pub struct PublishRequest {
     pub files: Files,
-    /// The same shape a real render takes. Its data should exercise the awkward
+    /// The same request a real render takes. Its data should exercise the awkward
     /// cases: long names, many line items, zero-rated items, reverse charge.
-    pub fixture: PublishedRenderRequest,
+    pub validation: PublishedRenderRequest,
 }
 
 impl<S: Send + Sync> FromRequest<S> for PublishRequest {
@@ -195,12 +225,17 @@ impl<S: Send + Sync> FromRequest<S> for PublishRequest {
 
     async fn from_request(request: Request, _state: &S) -> Result<Self, Self::Rejection> {
         let form = Form::read(request).await?;
-        let entrypoint = form_entrypoint(&form)?;
-        let fixture = form.json("fixture")?;
+
+        let validation = PublishedRenderRequest {
+            archival: form.json("archival")?.unwrap_or_default(),
+            brand: form.json("brand")?,
+            _lang: IgnoredAny,
+            data: form.data()?.unwrap_or_default(),
+        };
 
         Ok(Self {
-            fixture,
-            files: form.into_files(entrypoint),
+            validation,
+            files: form.into_template()?,
         })
     }
 }
@@ -237,7 +272,7 @@ pub async fn publish_template(
 ) -> Result<(StatusCode, Json<PublishResponse>), ErrorResponse> {
     let id = parse_id(&id).map_err(ErrorResponse::BadRequest)?;
 
-    let rendered = render_files(&state, request.files.clone(), request.fixture).await;
+    let rendered = render_files(&state, request.files.clone(), request.validation).await;
     let accepted = rendered.is_ok();
 
     let (errors, warnings) = match rendered {
@@ -319,13 +354,12 @@ async fn publish(
 // stored, only the data of this one document comes in.
 // ---------------------------------------------------------------------------
 
-/// The data of one document and how to render it.
+/// The data of one document, and the reserved names that control its render.
 ///
 /// `template.json` decides what kind of document the template produces, not the
-/// request. Unknown fields are ignored.
+/// request.
 #[derive(Deserialize)]
 pub struct PublishedRenderRequest {
-    pub data: serde_json::Value,
     /// Set for anything that will be archived. Fixed timestamp + PDF/A-3.
     #[serde(default)]
     pub archival: bool,
@@ -334,6 +368,12 @@ pub struct PublishedRenderRequest {
     /// Required for a template that names a brand, and ignored for any other.
     #[serde(default)]
     pub brand: Option<BrandVersion>,
+    /// Reserved, but without an effect yet.
+    #[serde(default, rename = "lang")]
+    _lang: IgnoredAny,
+    /// Every other field.
+    #[serde(flatten)]
+    pub data: Data,
 }
 
 /// The version is required: a render must not change when a brand does.

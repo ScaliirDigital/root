@@ -457,27 +457,23 @@ fn execute_job(engine: &mut Engine, payload: &[u8]) -> Result<(Vec<u8>, Vec<u8>)
     let job = serde_json::from_slice::<Job>(payload)
         .map_err(|error| format!("undecodable job: {error}"))?;
 
-    let (outcome, pdf) = match engine.render(
-        &job.files,
-        job.data.as_ref(),
-        job.xml.as_deref(),
-        &job.options,
-    ) {
-        Ok(document) => (
-            JobResult::Ok {
-                warnings: document.warnings,
-            },
-            document.pdf,
-        ),
+    let (outcome, pdf) =
+        match engine.render(&job.files, &job.data, job.xml.as_deref(), &job.options) {
+            Ok(document) => (
+                JobResult::Ok {
+                    warnings: document.warnings,
+                },
+                document.pdf,
+            ),
 
-        // The template is at fault, so this is an answer, not a failure.
-        Err(CompileError::Template { errors, warnings }) => {
-            (JobResult::Failed { errors, warnings }, Vec::new())
-        }
+            // The template is at fault, so this is an answer, not a failure.
+            Err(CompileError::Template { errors, warnings }) => {
+                (JobResult::Failed { errors, warnings }, Vec::new())
+            }
 
-        // Anything else is our problem, not something the caller can fix.
-        Err(error) => return Err(format!("render failed: {error}")),
-    };
+            // Anything else is our problem, not something the caller can fix.
+            Err(error) => return Err(format!("render failed: {error}")),
+        };
 
     let encoded = serde_json::to_vec(&outcome).expect("job result is always serializable");
 
@@ -603,14 +599,14 @@ mod tests {
     fn executable_job() -> Job {
         use std::collections::BTreeMap;
 
-        use crate::core::{Files, Pdf, RenderOptions};
+        use crate::core::{Data, Files, Pdf, RenderOptions};
 
         Job {
             files: Files {
                 entrypoint: "main.typ".to_owned(),
                 content: BTreeMap::from([("main.typ".to_owned(), b"= ok".to_vec())]),
             },
-            data: None,
+            data: Data::new(),
             xml: None,
             options: RenderOptions {
                 timestamp: None,

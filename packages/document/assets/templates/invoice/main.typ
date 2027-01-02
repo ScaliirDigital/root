@@ -14,21 +14,16 @@
 // generated from the same file, so the page and the XML cannot name different
 // businesses.
 //
-// The request is per document, injected by the host as an in-memory virtual
-// file. No fallback on purpose: missing or malformed data must fail here.
+// The data is per document: in a render, it replaces the example. No fallback on
+// purpose: missing or malformed data must fail here.
 #let identity = json("../../brand/identity.json")
-#let request = json("__data/request.json")
-#let data = request.data
-
-#if data == none {
-  panic("render data is required")
-}
+#let data = json("example/data.json")
 
 // ---------------------------------------------------------------------------
 // Locale
 // ---------------------------------------------------------------------------
 
-#let lang = request.at("lang", default: "de")
+#let lang = "de"
 
 #assert(
   lang in ("de", "en"),

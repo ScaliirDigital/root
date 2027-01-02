@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     cli::styles,
-    core::{CompileError, Files, Job, Limits, Pdf, REQUEST, RenderOptions, compile},
+    core::{CompileError, Files, Job, Limits, Pdf, RenderOptions, compile},
 };
 
 pub fn run(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> ExitCode {
@@ -34,8 +34,8 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
     // The parent of a bare `main.typ` is empty, which no file system call takes.
     let directory = Path::new(".").join(directory);
 
-    let mut files = match Files::read_template(&directory, entrypoint) {
-        Ok(files) => files,
+    let (mut files, data) = match Files::read_template(&directory, entrypoint, None) {
+        Ok(template) => template,
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;
@@ -46,28 +46,6 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
-
-    // Optional here, unlike `template check`: compiling is for looking at the
-    // result, and a template that needs no data should not need a request.
-    //
-    // Only the `data` half is passed on -- the rest of the request is context
-    // the engine derives itself.
-    let path = input.with_file_name(REQUEST);
-    let data = if path.exists() {
-        match fs::read(&path).map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes)) {
-            Ok(Ok(request)) => request.get("data").cloned(),
-            Ok(Err(error)) => {
-                eprintln!("error: {}: {error}", path.display());
-                return ExitCode::FAILURE;
-            }
-            Err(error) => {
-                eprintln!("error: {}: {error}", path.display());
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
 
     let job = Job {
         files,
