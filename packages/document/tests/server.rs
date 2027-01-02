@@ -2067,6 +2067,108 @@ fn a_template_that_attaches_the_xml_is_rejected_as_an_invoice() {
     assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
 }
 
+/// Creates a brand and an invoice template that names it, and publishes the
+/// brand as `acme`.
+fn local_invoice(service: &Service) -> (TempDir, PathBuf) {
+    let temp = tempfile::tempdir().expect("failed to create template directory");
+    let directory = temp.path().join("documents/brand");
+    let template = temp.path().join("documents/sales/invoice");
+
+    assert_success(&run(Command::new(EXE)
+        .args(["brand", "init"])
+        .arg(&directory)));
+    assert_success(&run(Command::new(EXE)
+        .args(["template", "init"])
+        .arg(&template)
+        .args(["--template", "invoice", "--brand"])
+        .arg(&directory)));
+    assert_success(&brand(service, &["publish", "acme", path_str(&directory)]));
+
+    (temp, template)
+}
+
+/// Runs `document compile`, which writes its PDFs to `current_dir`.
+fn compile(template: &Path, current_dir: &Path) -> Output {
+    run(Command::new(EXE)
+        .current_dir(current_dir)
+        .arg("compile")
+        .arg(template.join("main.typ")))
+}
+
+#[test]
+fn compile_writes_the_invoice_the_server_renders() {
+    let service = Service::start();
+    let (temp, template) = local_invoice(&service);
+
+    assert_success(&publish_with(
+        &service,
+        "invoice",
+        &template,
+        &["--brand", "acme@1"],
+    ));
+    assert_success(&compile(&template, temp.path()));
+
+    for lang in ["de", "en"] {
+        let mut request = branded_invoice_request("acme", 1);
+        request["lang"] = lang.into();
+
+        let response = render(&service, "invoice", &request);
+        assert_eq!(response.status(), 200, "{lang}");
+
+        let rendered = response.bytes().expect("no body");
+        let compiled =
+            fs::read(temp.path().join(format!("main.{lang}.pdf"))).expect("failed to read pdf");
+
+        // Not `assert_eq`, which would print both files.
+        assert!(rendered == compiled, "{lang}: the files differ");
+        assert!(String::from_utf8_lossy(&compiled).contains("factur-x.xml"));
+    }
+}
+
+#[test]
+fn check_and_compile_report_the_problems_of_an_invoice_like_publish() {
+    let service = Service::start();
+    let mut currency = invoice_request();
+    currency["currency"] = "EURO".into();
+
+    let (temp, template) = local_invoice(&service);
+    let source = fs::read_to_string(template.join("main.typ")).expect("failed to read template");
+    let attaching = format!("{source}\n#pdf.attach(\"factur-x.xml\", bytes(\"<own/>\"))\n");
+
+    for (data, source, expected) in [
+        (currency, &source, "`currency` is not an ISO 4217 code"),
+        (serde_json::json!({}), &source, "missing field `number`"),
+        (
+            invoice_request(),
+            &attaching,
+            "the template attaches `factur-x.xml` itself: remove it, because `document` \
+             attaches the XML of an invoice",
+        ),
+    ] {
+        fs::write(template.join("example/data.json"), data.to_string())
+            .expect("failed to write data");
+        fs::write(template.join("main.typ"), source).expect("failed to write template");
+
+        let published = publish_with(&service, "invoice", &template, &["--brand", "acme@1"]);
+        let published_stderr = String::from_utf8_lossy(&published.stderr);
+
+        assert!(!published.status.success(), "publish: {expected}");
+        assert!(
+            published_stderr.contains(expected),
+            "no `{expected}` in:\n{published_stderr}"
+        );
+
+        let check = run(Command::new(EXE).args(["template", "check"]).arg(&template));
+
+        for output in [check, compile(&template, temp.path())] {
+            assert!(!output.status.success(), "{expected}");
+            assert_eq!(String::from_utf8_lossy(&output.stderr), published_stderr);
+        }
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
 #[test]
 fn a_file_part_without_a_filename_is_rejected() {
     let service = Service::start();

@@ -2256,6 +2256,19 @@ fn the_invoice_footer_shows_the_vat_id_or_the_tax_number() {
 
     assert_success(&run(&mut init_invoice(&template, &brand)));
 
+    // This profile allows a business with neither number.
+    fs::write(
+        template.join("template.json"),
+        serde_json::json!({
+            "brand": "../../brand",
+            "languages": ["de", "en"],
+            "profile": "basic",
+            "type": "invoice",
+        })
+        .to_string(),
+    )
+    .expect("failed to write template settings");
+
     let identity = fs::read(brand.join("identity.json")).expect("failed to read identity");
     let mut identity: serde_json::Value =
         serde_json::from_slice(&identity).expect("failed to parse identity");
@@ -2329,6 +2342,112 @@ fn the_invoice_footer_shows_the_vat_id_or_the_tax_number() {
                 }
             }
         }
+    }
+}
+
+/// `template check` and `compile`. The PDFs of `compile` go to `current_dir`.
+fn local_renders(template: &Path, current_dir: &Path) -> [Command; 2] {
+    let mut check = document();
+    check.args(["template", "check"]).arg(template);
+
+    let mut compile = document();
+    compile.arg("compile").arg(template.join("main.typ"));
+
+    [check, compile].map(|mut command| {
+        command.current_dir(current_dir);
+        command
+    })
+}
+
+fn has_pdf(directory: &Path) -> bool {
+    fs::read_dir(directory)
+        .expect("failed to read directory")
+        .map(|entry| entry.expect("failed to read entry").path())
+        .any(|path| path.extension().is_some_and(|extension| extension == "pdf"))
+}
+
+#[test]
+fn check_and_compile_refuse_an_invoice_template_without_example_data() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "documents/brand");
+    let template = temp.path().join("documents/sales/invoice");
+
+    assert_success(&run(&mut init_invoice(&template, &brand)));
+    fs::remove_file(template.join("example/data.json")).expect("failed to remove data");
+
+    for mut command in local_renders(&template, temp.path()) {
+        let output = run(&mut command);
+
+        assert_failure(&output);
+        assert_eq!(stderr(&output), "error: missing field `number`\n");
+    }
+
+    assert!(!has_pdf(temp.path()));
+}
+
+#[test]
+fn check_and_compile_refuse_a_brand_the_profile_does_not_allow() {
+    let temp = temp();
+    let brand = init_brand(temp.path(), "documents/brand");
+    let valid = init_brand(temp.path(), "valid");
+    let template = temp.path().join("documents/sales/invoice");
+
+    assert_success(&run(&mut init_invoice(&template, &brand)));
+
+    let identity = fs::read(brand.join("identity.json")).expect("failed to read identity");
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&identity).expect("failed to parse identity");
+    let business = identity["business"]
+        .as_object_mut()
+        .expect("business is not an object");
+    business.remove("vat_id");
+    business.remove("tax_number");
+    fs::write(brand.join("identity.json"), identity.to_string()).expect("failed to write identity");
+
+    for mut command in local_renders(&template, temp.path()) {
+        let output = run(&mut command);
+
+        assert_failure(&output);
+        assert!(
+            stderr(&output).contains("vat_id"),
+            "unexpected error: {}",
+            stderr(&output)
+        );
+        assert!(!has_pdf(temp.path()));
+    }
+
+    for mut command in local_renders(&template, temp.path()) {
+        assert_success(&run(command.arg("--brand").arg(&valid)));
+    }
+
+    assert!(has_pdf(temp.path()));
+}
+
+#[test]
+fn a_plain_document_has_a_fixed_date_in_check_and_the_current_one_in_compile() {
+    for (condition, check_succeeds) in [("== 1970", true), ("> 1970", false)] {
+        let temp = temp();
+        let template = temp.path().join("plain");
+
+        fs::create_dir(&template).expect("failed to create template");
+        fs::write(
+            template.join("main.typ"),
+            format!("#assert(datetime.today().year() {condition})\nDated"),
+        )
+        .expect("failed to write template");
+
+        let [mut check, mut compile] = local_renders(&template, temp.path());
+
+        assert_eq!(
+            run(&mut check).status.success(),
+            check_succeeds,
+            "check {condition}"
+        );
+        assert_eq!(
+            run(&mut compile).status.success(),
+            !check_succeeds,
+            "compile {condition}"
+        );
     }
 }
 

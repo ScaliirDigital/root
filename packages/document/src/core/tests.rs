@@ -38,10 +38,11 @@ fn template(name: &str) -> Files {
 fn invoice() -> Files {
     let (mut files, settings, _) = read_template("invoice");
 
-    files
-        .add_brand(&template_root("invoice"), settings.brand.as_deref(), None)
+    let path = settings.brand.expect("the template names no brand");
+    let brand = Files::read_brand(&template_root("invoice").join(&path))
         .unwrap_or_else(|error| panic!("{error}"));
 
+    files.insert_brand(&path, &brand);
     files
 }
 

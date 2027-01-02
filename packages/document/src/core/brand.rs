@@ -102,31 +102,26 @@ pub(super) fn brand_path(entrypoint: &str, brand: &str) -> Result<VirtualPath, F
 }
 
 impl Files {
-    /// Adds the brand in `brand`, or else the one at `path` from the template in
-    /// `directory`. The template reads it from `path`, which is `None` if it names
-    /// no brand.
+    /// Reads the brand in `brand`, or else the one at `path` from the template in
+    /// `directory`. `path` is `None` if the template names no brand, and then so is
+    /// the result.
     ///
     /// # Errors
     ///
     /// [`FilesError::Brand`] if the brand is invalid, or if `brand` is given for
     /// a template without a brand.
-    pub fn add_brand(
-        &mut self,
+    pub fn select_brand(
         directory: &Path,
         path: Option<&str>,
         brand: Option<&Path>,
-    ) -> Result<(), FilesError> {
+    ) -> Result<Option<Self>, FilesError> {
         match (path, brand) {
-            (Some(path), _) => {
-                let brand = Self::read_brand(brand.unwrap_or(&directory.join(path)))?;
-                self.insert_brand(path, &brand);
-                Ok(())
-            }
+            (Some(path), _) => Self::read_brand(brand.unwrap_or(&directory.join(path))).map(Some),
             (None, Some(brand)) => Err(invalid(
                 brand,
                 format!("the template names no brand: add `brand` to `{TEMPLATE}`"),
             )),
-            (None, None) => Ok(()),
+            (None, None) => Ok(None),
         }
     }
 

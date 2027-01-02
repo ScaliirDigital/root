@@ -268,12 +268,12 @@ read them from the identity of the selected brand, so they cannot name different
 businesses.
 
 A template contains no code for the XML: `document` attaches it to every invoice
-as `factur-x.xml`. A template that attaches a file with this name itself is
-refused with 422 when it is published as an invoice template. Its other attachments
-are kept.
+as `factur-x.xml`. An invoice template that attaches a file with this name itself is
+refused by `template check` and `document compile`, and with 422 at publish.
+Other attachments are kept.
 
-`template check` and `document compile` check `template.json` and the page. The
-invoice data and the XML are first checked at publish, with the example data.
+`template check` and `document compile` check the example data like the server, with
+the identity of the local brand. `compile` writes the PDF the server renders.
 
 An invoice is always rendered as PDF/A-3b with a fixed timestamp —
 that is the container attachments require, so you never have to ask for it.
@@ -291,7 +291,7 @@ One binary, whether you are editing a template or running the service.
 | | |
 |---|---|
 | `document template init <dir> [--template minimal\|invoice] [--compile] [--brand <dir>]` | write a built-in template that names the brand, and render it with `--compile` |
-| `document template check <dir> [--brand <dir>]` | compile against the data, exit 0 or 1 |
+| `document template check <dir> [--brand <dir>]` | compile against the data, and check the data of an invoice, exit 0 or 1 |
 | `document template hash <dir>` | the bundle's content address |
 | `document template publish <id> <dir> [--brand <id>@<version>]` | validate it with the example data and store it as a new version |
 | `document template list` | what is published |
@@ -302,7 +302,7 @@ One binary, whether you are editing a template or running the service.
 | `document brand publish <id> <dir>` | upload it as a new version |
 | `document brand list` | what is published |
 | `document brand get <id> <version>` | the manifest of one version |
-| `document compile <entrypoint> [--brand <dir>] [--lang <language>]` | render locally, no server: one PDF per language, or only the given one |
+| `document compile <entrypoint> [--brand <dir>] [--lang <language>]` | render locally, no server: one PDF per language, or only the given one; checks the data of an invoice too |
 | `document serve` | the HTTP service |
 
 `hash` is what makes the claim at the top checkable. It prints the same address
