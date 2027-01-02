@@ -6,19 +6,29 @@ use std::{
 
 use crate::{
     cli::styles,
-    core::{CompileError, Files, Job, Limits, Pdf, RenderOptions, compile},
+    core::{CompileError, Files, Job, Limits, Pdf, RenderOptions, compile_each},
 };
 
-pub fn run(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> ExitCode {
+pub fn run(
+    input: PathBuf,
+    output: Option<PathBuf>,
+    brand: Option<&Path>,
+    lang: Option<String>,
+) -> ExitCode {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
 
-    runtime.block_on(run_async(input, output, brand))
+    runtime.block_on(run_async(input, output, brand, lang))
 }
 
-async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>) -> ExitCode {
+async fn run_async(
+    input: PathBuf,
+    output: Option<PathBuf>,
+    brand: Option<&Path>,
+    lang: Option<String>,
+) -> ExitCode {
     // The bundle is the entrypoint's directory: the same set the server would
     // receive, so a local compile cannot succeed on files a publish would miss.
     let Some(directory) = input.parent() else {
@@ -34,7 +44,7 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
     // The parent of a bare `main.typ` is empty, which no file system call takes.
     let directory = Path::new(".").join(directory);
 
-    let (mut files, data) = match Files::read_template(&directory, entrypoint, None) {
+    let (mut files, settings, data) = match Files::read_template(&directory, entrypoint, None) {
         Ok(template) => template,
         Err(error) => {
             eprintln!("error: {error}");
@@ -42,7 +52,20 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
         }
     };
 
-    if let Err(error) = files.add_brand(&directory, brand) {
+    let languages = match lang {
+        Some(_) => settings.language(lang).map(|lang| vec![lang]),
+        None => Ok(settings.every_language()),
+    };
+
+    let languages = match languages {
+        Ok(languages) => languages,
+        Err(problem) => {
+            eprintln!("error: {problem}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Err(error) = files.add_brand(&directory, settings.brand.as_deref(), brand) {
         eprintln!("error: {error}");
         return ExitCode::FAILURE;
     }
@@ -51,20 +74,16 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
         files,
         data,
         xml: None,
+        names_brand: settings.brand.is_some(),
         options: RenderOptions {
             timestamp: None,
             standard: Pdf::Plain,
+            lang: None,
         },
     };
 
-    let pdf = match compile(&job, Limits::default()).await {
-        Ok(document) => {
-            for warning in &document.warnings {
-                eprintln!("warning: {warning}");
-            }
-
-            document.pdf
-        }
+    let documents = match compile_each(job, languages.clone(), Limits::default()).await {
+        Ok(documents) => documents,
         Err(CompileError::Template { errors, .. }) => {
             for error in &errors {
                 eprintln!("error: {error}");
@@ -78,17 +97,31 @@ async fn run_async(input: PathBuf, output: Option<PathBuf>, brand: Option<&Path>
         }
     };
 
-    // Never beside the entrypoint: the bundle is read from that directory, so
-    // an earlier compile would end up published as part of the template.
-    let output = output.unwrap_or_else(|| {
-        PathBuf::from(input.file_stem().unwrap_or_default()).with_extension("pdf")
-    });
+    for (language, document) in languages.iter().zip(documents) {
+        for warning in &document.warnings {
+            eprintln!("warning: {warning}");
+        }
 
-    if let Err(error) = fs::write(&output, pdf) {
-        eprintln!("error: {}: {error}", output.display());
-        return ExitCode::FAILURE;
+        // By default never beside the entrypoint: the bundle is read from that
+        // directory, so an earlier compile would end up published as part of the
+        // template.
+        let output = match language {
+            Some(language) => output
+                .as_deref()
+                .unwrap_or(Path::new(entrypoint))
+                .with_extension(format!("{language}.pdf")),
+            None => output.clone().unwrap_or_else(|| {
+                PathBuf::from(input.file_stem().unwrap_or_default()).with_extension("pdf")
+            }),
+        };
+
+        if let Err(error) = fs::write(&output, document.pdf) {
+            eprintln!("error: {}: {error}", output.display());
+            return ExitCode::FAILURE;
+        }
+
+        println!("{} {}", styles::ok("COMPILED"), output.display());
     }
 
-    println!("{} {}", styles::ok("COMPILED"), output.display());
     ExitCode::SUCCESS
 }

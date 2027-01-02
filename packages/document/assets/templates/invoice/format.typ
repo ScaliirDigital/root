@@ -1,16 +1,13 @@
 // Formatters for dates, amounts and rates.
-//
-// They depend only on their arguments, read no files and decide no layout.
 
-// The data carries ISO dates; the document shows the local form.
+// `2026-07-30` prints as "30.07.2026".
 #let date(iso) = {
   let parts = iso.split("-")
   parts.at(2) + "." + parts.at(1) + "." + parts.at(0)
 }
 
-// Amounts arrive as decimal strings, never as floats. The host has already
-// computed and validated them; parsing to a float here would reintroduce
-// exactly the rounding the string representation exists to avoid.
+// `1289.5` prints as "1289,50 EUR". The amount stays text, because a float would
+// round it.
 #let money(amount, currency: "EUR") = {
   let parts = str(amount).split(".")
   let whole = parts.at(0)

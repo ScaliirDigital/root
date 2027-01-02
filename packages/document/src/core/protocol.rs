@@ -42,6 +42,9 @@ pub struct Job {
     #[serde(default)]
     pub xml: Option<String>,
 
+    /// Whether `template.json` names a brand.
+    pub names_brand: bool,
+
     #[serde(with = "options_repr")]
     pub options: RenderOptions,
 }
@@ -168,6 +171,7 @@ mod options_repr {
     struct Repr {
         timestamp: Option<i64>,
         a3b: bool,
+        lang: Option<String>,
     }
 
     pub fn serialize<S: Serializer>(
@@ -177,6 +181,7 @@ mod options_repr {
         Repr {
             timestamp: value.timestamp,
             a3b: value.standard == Pdf::A3b,
+            lang: value.lang.clone(),
         }
         .serialize(serializer)
     }
@@ -189,6 +194,7 @@ mod options_repr {
         Ok(RenderOptions {
             timestamp: repr.timestamp,
             standard: if repr.a3b { Pdf::A3b } else { Pdf::Plain },
+            lang: repr.lang,
         })
     }
 

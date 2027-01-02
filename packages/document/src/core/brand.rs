@@ -1,5 +1,4 @@
-//! The identity and the logo, shared by several templates, and the settings of a
-//! template, which name them and the kind of document it produces.
+//! The identity and the logo, shared by several templates.
 
 use std::{
     collections::BTreeMap,
@@ -7,66 +6,21 @@ use std::{
     path::{Component, Path, PathBuf, absolute},
 };
 
-use serde::{Deserialize, Deserializer};
-
 use crate::core::{
     engine::is_svg,
-    files::{Data, Files, FilesError, RESERVED, VirtualPath, collect, parse_data},
+    files::{Files, FilesError, RESERVED, VirtualPath, collect},
     invoice::Identity,
-    profile::Profile,
+    template::TEMPLATE,
 };
 
 pub const IDENTITY: &str = "identity.json";
 pub const LOGO: &str = "logo.svg";
-
-/// The settings of a template. The file lies beside the entrypoint.
-pub const TEMPLATE: &str = "template.json";
 
 /// How far a brand may lie above the template directory.
 ///
 /// The engine adds one directory per level to the path of every file, and Typst
 /// keeps these paths for the life of the worker.
 const MAX_LEVELS: usize = 4;
-
-/// What kind of document a template produces.
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum DocumentKind {
-    Invoice,
-}
-
-/// The content of `template.json`.
-///
-/// Without `deserialize_with`, `null` would mean the same as a missing setting.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settings {
-    #[serde(default, deserialize_with = "not_null")]
-    brand: Option<String>,
-    #[serde(default, deserialize_with = "not_null")]
-    profile: Option<Profile>,
-    /// Without a type, the template produces a plain document.
-    #[serde(default, deserialize_with = "not_null", rename = "type")]
-    kind: Option<DocumentKind>,
-}
-
-impl Settings {
-    /// Checks which setting needs which, and reports the first problem.
-    fn check(self) -> Result<Self, &'static str> {
-        match (self.kind, self.profile, &self.brand) {
-            (Some(DocumentKind::Invoice), None, _) => Err("`type` needs `profile`"),
-            (Some(DocumentKind::Invoice), _, None) => Err("`type` needs `brand`"),
-            (None, Some(_), _) => Err("`profile` needs `type`"),
-            _ => Ok(self),
-        }
-    }
-}
-
-fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
-}
 
 /// Resolves `.` and `..` by name alone, without a file system. A `..` that leads
 /// out of `path` is kept.
@@ -122,124 +76,50 @@ pub fn brand_from(directory: &Path, brand: &Path) -> Result<String, FilesError> 
     relative().ok_or_else(|| misplaced(&brand.display().to_string()))
 }
 
+/// The path of `brand`, as `template.json` beside `entrypoint` names it, relative
+/// to the template directory, such as `../../brand`.
+///
+/// # Errors
+///
+/// [`FilesError::Brand`] for a path that does not lead one to [`MAX_LEVELS`]
+/// levels above the template directory and then into one directory.
+pub(super) fn brand_path(entrypoint: &str, brand: &str) -> Result<VirtualPath, FilesError> {
+    let path = normalize(&Path::new(entrypoint).with_file_name(brand));
+    let levels = path
+        .components()
+        .filter(|component| *component == Component::ParentDir)
+        .count();
+
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            *name != RESERVED
+                && (1..=MAX_LEVELS).contains(&levels)
+                && path.components().count() == levels + 1
+        })
+        .map(|name| "../".repeat(levels) + name)
+        .ok_or_else(|| misplaced(brand))
+}
+
 impl Files {
-    /// Reads the template in `directory` and applies the checks of the server, so
-    /// a template that passes here can also be published. The brand is not read.
-    ///
-    /// The example data is not part of the files. It is returned beside them, or
-    /// else the content of the file `data`, if given. Without either, the data is
-    /// empty.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Files::read_dir`], [`Files::validate`], and
-    /// [`Files::brand_path`], and [`FilesError::Brand`] for invalid example data,
-    /// even if `data` is given, and for a file `data` that is unreadable or
-    /// invalid.
-    pub fn read_template(
-        directory: &Path,
-        entrypoint: &str,
-        data: Option<&Path>,
-    ) -> Result<(Self, Data), FilesError> {
-        let mut files = Self::read_dir(directory, entrypoint)?;
-        let path = files.example_path();
-        let example = files.content.remove(&path);
-
-        files.validate()?;
-        files.brand_path()?;
-
-        let parse =
-            |path: &Path, bytes: &[u8]| parse_data(bytes).map_err(|problem| invalid(path, problem));
-
-        let example = match example {
-            Some(bytes) => parse(Path::new(&path), &bytes)?,
-            None => Data::new(),
-        };
-
-        let data = match data {
-            Some(path) => {
-                let bytes = fs::read(path).map_err(|error| invalid(path, error.to_string()))?;
-                parse(path, &bytes)?
-            }
-            None => example,
-        };
-
-        Ok((files, data))
-    }
-
-    /// The checked content of `template.json`, or the default without the file.
-    fn settings(&self) -> Result<Settings, FilesError> {
-        let path = self.beside_entrypoint(TEMPLATE);
-
-        self.content
-            .get(&path)
-            .map_or(Ok(Settings::default()), |bytes| {
-                // A derived struct also accepts an array, so the object is checked first.
-                serde_json::from_slice::<serde_json::Map<_, _>>(bytes)
-                    .and_then(|_| serde_json::from_slice::<Settings>(bytes))
-                    .map_err(|error| error.to_string())
-                    .and_then(|settings| settings.check().map_err(ToOwned::to_owned))
-                    .map_err(|problem| invalid(Path::new(&path), problem))
-            })
-    }
-
-    /// The path in `template.json`, as it is written there.
-    pub(super) fn declared_brand(&self) -> Result<Option<String>, FilesError> {
-        Ok(self.settings()?.brand)
-    }
-
-    /// The profile of the invoices the template produces, or `None` if it
-    /// produces plain documents. A template with a profile also names a brand.
-    ///
-    /// # Errors
-    ///
-    /// [`FilesError::Brand`] for an invalid `template.json`.
-    pub fn invoice_profile(&self) -> Result<Option<Profile>, FilesError> {
-        Ok(self.settings()?.profile)
-    }
-
-    /// The path of the brand, relative to the template directory, such as
-    /// `../../brand`.
-    ///
-    /// # Errors
-    ///
-    /// [`FilesError::Brand`] for an invalid `template.json`, and for a path that
-    /// does not lead one to [`MAX_LEVELS`] levels above the template directory and
-    /// then into one directory.
-    pub fn brand_path(&self) -> Result<Option<VirtualPath>, FilesError> {
-        let Some(brand) = self.declared_brand()? else {
-            return Ok(None);
-        };
-
-        let path = normalize(&Path::new(&self.entrypoint).with_file_name(&brand));
-        let levels = path
-            .components()
-            .filter(|component| *component == Component::ParentDir)
-            .count();
-
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .filter(|name| {
-                *name != RESERVED
-                    && (1..=MAX_LEVELS).contains(&levels)
-                    && path.components().count() == levels + 1
-            })
-            .map(|name| Some("../".repeat(levels) + name))
-            .ok_or_else(|| misplaced(&brand))
-    }
-
-    /// Adds the brand in `brand`, or else the one that the template in
-    /// `directory` names, at the path the template reads it from.
+    /// Adds the brand in `brand`, or else the one at `path` from the template in
+    /// `directory`. The template reads it from `path`, which is `None` if it names
+    /// no brand.
     ///
     /// # Errors
     ///
     /// [`FilesError::Brand`] if the brand is invalid, or if `brand` is given for
     /// a template without a brand.
-    pub fn add_brand(&mut self, directory: &Path, brand: Option<&Path>) -> Result<(), FilesError> {
-        match (self.brand_path()?, brand) {
+    pub fn add_brand(
+        &mut self,
+        directory: &Path,
+        path: Option<&str>,
+        brand: Option<&Path>,
+    ) -> Result<(), FilesError> {
+        match (path, brand) {
             (Some(path), _) => {
-                let brand = Self::read_brand(brand.unwrap_or(&directory.join(&path)))?;
-                self.insert_brand(&path, &brand);
+                let brand = Self::read_brand(brand.unwrap_or(&directory.join(path)))?;
+                self.insert_brand(path, &brand);
                 Ok(())
             }
             (None, Some(brand)) => Err(invalid(
@@ -328,7 +208,7 @@ impl Files {
     }
 }
 
-fn invalid(path: &Path, problem: String) -> FilesError {
+pub(super) fn invalid(path: &Path, problem: String) -> FilesError {
     FilesError::Brand {
         path: path.display().to_string(),
         problem,
@@ -369,28 +249,6 @@ fn check_identity(bytes: &[u8]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// A template whose settings contain `settings`.
-    fn template(entrypoint: &str, settings: &str) -> Files {
-        let mut files = Files {
-            entrypoint: entrypoint.to_owned(),
-            content: BTreeMap::new(),
-        };
-
-        files.content.insert(
-            files.beside_entrypoint(TEMPLATE),
-            settings.as_bytes().to_vec(),
-        );
-
-        files
-    }
-
-    fn naming(entrypoint: &str, brand: &str) -> Files {
-        template(
-            entrypoint,
-            &serde_json::json!({ "brand": brand }).to_string(),
-        )
-    }
-
     // -----------------------------------------------------------------------
     // Path
     // -----------------------------------------------------------------------
@@ -406,11 +264,9 @@ mod tests {
             ("main.typ", "../../../../brand", "../../../../brand"),
             ("src/main.typ", "../../brand", "../brand"),
         ] {
-            let found = naming(entrypoint, brand)
-                .brand_path()
-                .expect("the path is valid");
+            let found = brand_path(entrypoint, brand).expect("the path is valid");
 
-            assert_eq!(found.as_deref(), Some(path), "{brand}");
+            assert_eq!(found, path, "{brand}");
         }
     }
 
@@ -427,8 +283,7 @@ mod tests {
             ("main.typ", "brand"),
             ("src/main.typ", "../brand"),
         ] {
-            let error = naming(entrypoint, brand)
-                .brand_path()
+            let error = brand_path(entrypoint, brand)
                 .expect_err("the path is invalid")
                 .to_string();
 
@@ -438,97 +293,6 @@ mod tests {
                 )),
                 "{error}"
             );
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // `template.json`
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn a_template_does_not_have_to_name_a_brand() {
-        let path = template("main.typ", "{}")
-            .brand_path()
-            .expect("the settings are valid");
-
-        assert_eq!(path, None);
-    }
-
-    #[test]
-    fn refuses_invalid_settings() {
-        for settings in [
-            r#"{"brands":"../brand"}"#,
-            r#"{"brand":null}"#,
-            r#"{"brand":1}"#,
-            r#"{"brand":"../brand","profile":"basic","type":"letter"}"#,
-            r#"{"brand":"../brand","profile":"basic","type":null}"#,
-            r#"{"brand":"../brand","profile":"extended","type":"invoice"}"#,
-            r#"{"brand":"../brand","profile":null,"type":"invoice"}"#,
-            r#"{"profile":null}"#,
-            r#"{"type":null}"#,
-            "[]",
-            r#"["../brand"]"#,
-            "{ nope",
-        ] {
-            let error = template("main.typ", settings)
-                .brand_path()
-                .expect_err("the settings are invalid")
-                .to_string();
-
-            assert!(error.starts_with("`template.json`: "), "{error}");
-        }
-    }
-
-    #[test]
-    fn refuses_settings_that_miss_another() {
-        for (settings, problem) in [
-            (r#"{"type":"invoice"}"#, "`type` needs `profile`"),
-            (
-                r#"{"brand":"../brand","type":"invoice"}"#,
-                "`type` needs `profile`",
-            ),
-            (
-                r#"{"profile":"basic","type":"invoice"}"#,
-                "`type` needs `brand`",
-            ),
-            (r#"{"profile":"basic"}"#, "`profile` needs `type`"),
-            (
-                r#"{"brand":"../brand","profile":"basic"}"#,
-                "`profile` needs `type`",
-            ),
-        ] {
-            let error = template("main.typ", settings)
-                .invoice_profile()
-                .expect_err("a setting is missing")
-                .to_string();
-
-            assert_eq!(error, format!("`template.json`: {problem}"), "{settings}");
-        }
-    }
-
-    #[test]
-    fn reads_the_profile_of_an_invoice_template() {
-        for (settings, profile) in [
-            (
-                r#"{"brand":"../brand","profile":"minimum","type":"invoice"}"#,
-                Some(Profile::Minimum),
-            ),
-            (
-                r#"{"brand":"../brand","profile":"basic","type":"invoice"}"#,
-                Some(Profile::Basic),
-            ),
-            (
-                r#"{"brand":"../brand","profile":"en16931","type":"invoice"}"#,
-                Some(Profile::En16931),
-            ),
-            (r#"{"brand":"../brand"}"#, None),
-            ("{}", None),
-        ] {
-            let found = template("main.typ", settings)
-                .invoice_profile()
-                .expect("the settings are valid");
-
-            assert_eq!(found, profile, "{settings}");
         }
     }
 }

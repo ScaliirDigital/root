@@ -50,7 +50,7 @@ document template check ./hello
 ```
 
 ```
-PASSED  hello f4f0af09642e (1 files, 10515 bytes, 0 warnings)
+PASSED  hello d08f007a6566 (1 files, 10515 bytes, 0 warnings)
 ```
 
 Exit code `0` when it renders, `1` when it does not, with the compiler
@@ -64,7 +64,7 @@ document template publish hello ./hello
 ```
 
 ```
-PUBLISHED  hello v1 (f4f0af09642e)
+PUBLISHED  hello v1 (d08f007a6566)
 ```
 
 Publishing first validates the template: it renders the example data in
@@ -94,13 +94,13 @@ documents/
   brand/                    identity.json, logo.svg
   invoice/
   sales/invoice/
-    de.json, en.json
     example/data.json       example data, for editing locally and for the
                             validation at publish
     format.typ              the formatters for dates, amounts and rates
+    lang/                   de.json, en.json: the texts of the page
     layout.typ              the building blocks of the page
     main.typ                the entrypoint: reads the inputs and composes the page
-    template.json           the settings: which brand the template reads
+    template.json           the settings: the brand, the languages and the kind of document
   sales/quote/
 ```
 
@@ -132,6 +132,10 @@ A template reaches nothing outside its own file set and its brand: no file syste
 resolver, no package resolver, no network. Not providing them *is* the sandbox.
 Compiles run in pooled worker processes, because a runaway Typst loop cannot be
 cancelled from inside its own thread.
+
+A template lists its languages in `template.json`, for example
+`"languages": ["de", "en"]`, and reads the one to render from `sys.inputs.lang`.
+`lang` in a request selects one of them, and without it the first one applies.
 
 Two templates ship in the binary. `--template minimal` is the default and needs
 no brand; `--template invoice` is a complete Factur-X invoice and requires
@@ -298,7 +302,7 @@ One binary, whether you are editing a template or running the service.
 | `document brand publish <id> <dir>` | upload it as a new version |
 | `document brand list` | what is published |
 | `document brand get <id> <version>` | the manifest of one version |
-| `document compile <entrypoint> [--brand <dir>]` | render locally, no server |
+| `document compile <entrypoint> [--brand <dir>] [--lang <language>]` | render locally, no server: one PDF per language, or only the given one |
 | `document serve` | the HTTP service |
 
 `hash` is what makes the claim at the top checkable. It prints the same address

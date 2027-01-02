@@ -1115,6 +1115,192 @@ fn compile_rejects_a_non_utf8_source_file() {
 }
 
 // -----------------------------------------------------------------------------
+// Language
+// -----------------------------------------------------------------------------
+
+/// A template without data that states `languages`.
+fn template_with_languages(parent: &Path, languages: &[&str], source: &str) -> PathBuf {
+    let directory = parent.join("letter");
+
+    fs::create_dir_all(&directory).expect("failed to create template");
+    fs::write(directory.join("main.typ"), source).expect("failed to write template");
+    fs::write(
+        directory.join("template.json"),
+        serde_json::json!({ "languages": languages }).to_string(),
+    )
+    .expect("failed to write template settings");
+
+    directory
+}
+
+#[test]
+fn compile_writes_every_language_or_the_given_one() {
+    let temp = temp();
+    let template = temp.path().join("documents/invoice");
+    let brand = init_brand(temp.path(), "documents/brand");
+
+    assert_success(&run(&mut init_invoice(&template, &brand)));
+
+    for (args, expected) in [
+        (&[][..], &["main.de.pdf", "main.en.pdf"][..]),
+        (&["--lang", "en"], &["main.en.pdf"]),
+        (&["--output", "x.pdf"], &["x.de.pdf", "x.en.pdf"]),
+        (&["--output", "x.pdf", "--lang", "en"], &["x.en.pdf"]),
+        (&["--output", "x.out", "--lang", "de"], &["x.de.pdf"]),
+    ] {
+        let directory = tempfile::tempdir().expect("failed to create output directory");
+
+        let output = run(document()
+            .current_dir(directory.path())
+            .arg("compile")
+            .arg(template.join("main.typ"))
+            .args(args));
+
+        assert_success(&output);
+
+        let written = read_files(directory.path());
+        assert_eq!(
+            written
+                .keys()
+                .map(|path| path_str(path))
+                .collect::<Vec<_>>(),
+            expected,
+            "{args:?}"
+        );
+
+        for name in expected {
+            let title = if name.ends_with(".de.pdf") {
+                "Rechnung"
+            } else {
+                "Invoice"
+            };
+            let text = pdf_text(&directory.path().join(name));
+
+            assert!(text.contains(title), "{args:?}, {name}:\n{text}");
+            assert!(stdout(&output).contains(&format!("COMPILED {name}")));
+        }
+    }
+}
+
+#[test]
+fn compile_keeps_a_dotted_name_before_the_language() {
+    let temp = temp();
+    let template = template_with_languages(temp.path(), &["de", "en"], "Hello");
+    let output_directory = temp.path().join("output");
+
+    fs::rename(template.join("main.typ"), template.join("letter.v2.typ"))
+        .expect("failed to rename the entrypoint");
+    fs::create_dir(&output_directory).expect("failed to create output directory");
+
+    for (args, expected) in [
+        (&[][..], ["letter.v2.de.pdf", "letter.v2.en.pdf"]),
+        (&["--output", "x.v2.pdf"], ["x.v2.de.pdf", "x.v2.en.pdf"]),
+    ] {
+        let output = run(document()
+            .current_dir(&output_directory)
+            .arg("compile")
+            .arg(template.join("letter.v2.typ"))
+            .args(args));
+
+        assert_success(&output);
+
+        for name in expected {
+            assert!(output_directory.join(name).is_file(), "{args:?}: {name}");
+        }
+    }
+}
+
+#[test]
+fn compile_refuses_a_language_the_template_does_not_offer() {
+    let temp = temp();
+    let invoice = temp.path().join("documents/invoice");
+    let brand = init_brand(temp.path(), "documents/brand");
+    let output_directory = temp.path().join("output");
+
+    assert_success(&run(&mut init_invoice(&invoice, &brand)));
+    fs::create_dir(&output_directory).expect("failed to create output directory");
+
+    for (template, lang, problem) in [
+        (
+            invoice,
+            "fr",
+            "the template does not offer `fr`, only `de`, `en`",
+        ),
+        (
+            init_template(temp.path(), "minimal"),
+            "de",
+            "the template does not offer `de`: it states no `languages` in `template.json`",
+        ),
+    ] {
+        let output = run(document()
+            .current_dir(&output_directory)
+            .arg("compile")
+            .arg(template.join("main.typ"))
+            .args(["--lang", lang]));
+
+        assert_failure(&output);
+        assert!(stderr(&output).contains(problem), "{}", stderr(&output));
+        assert_eq!(read_files(&output_directory), BTreeMap::new());
+    }
+}
+
+#[test]
+fn check_and_compile_fail_if_one_language_fails() {
+    for languages in [["en", "de"], ["de", "en"]] {
+        let temp = temp();
+        let template = template_with_languages(
+            temp.path(),
+            &languages,
+            r#"#assert(sys.inputs.lang != "en", message: "no English")"#,
+        );
+        let files = read_files(temp.path());
+
+        let check = run(document().args(["template", "check"]).arg(&template));
+        let compile = run(document()
+            .current_dir(temp.path())
+            .arg("compile")
+            .arg(template.join("main.typ")));
+
+        for output in [&check, &compile] {
+            assert_failure(output);
+            assert!(
+                stderr(output)
+                    .lines()
+                    .any(|line| line.starts_with("error: `en`: ") && line.contains("no English")),
+                "{languages:?}: {}",
+                stderr(output)
+            );
+        }
+
+        assert!(stdout(&check).contains("FAILED  letter (1 errors)"));
+        assert_eq!(read_files(temp.path()), files);
+    }
+}
+
+#[test]
+fn check_counts_the_warnings_of_every_language() {
+    let temp = temp();
+    let template = template_with_languages(
+        temp.path(),
+        &["de", "en"],
+        "#set text(font: \"No Such Font\")\n= Heading",
+    );
+
+    let output = run(document().args(["template", "check"]).arg(&template));
+
+    assert_success(&output);
+    assert!(stdout(&output).contains(" 2 warnings)"));
+
+    for lang in ["de", "en"] {
+        assert!(
+            stderr(&output).contains(&format!("warning: `{lang}`: ")),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Styling
 //
 // stdout is a pipe under test, so the colour path is never taken by default --
@@ -1566,10 +1752,10 @@ fn init_names_the_brand_only_in_the_entrypoint_and_the_settings() {
         assert_eq!(
             files.keys().map(|path| path_str(path)).collect::<Vec<_>>(),
             [
-                "de.json",
-                "en.json",
                 "example/data.json",
                 "format.typ",
+                "lang/de.json",
+                "lang/en.json",
                 "layout.typ",
                 "main.typ",
                 "template.json",
@@ -1583,6 +1769,30 @@ fn init_names_the_brand_only_in_the_entrypoint_and_the_settings() {
             .collect();
 
         assert_eq!(naming_the_brand, ["main.typ", "template.json"]);
+    }
+}
+
+#[test]
+fn the_built_in_templates_describe_only_themselves() {
+    let files = read_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/templates"));
+
+    assert!(files.contains_key(Path::new("invoice/main.typ")));
+    assert!(files.contains_key(Path::new("minimal/main.typ")));
+
+    for (path, content) in files {
+        let content = String::from_utf8(content)
+            .expect("a template file is not utf-8")
+            .to_lowercase();
+
+        for word in [
+            "engine", "factur", "host", "inject", "rust", "server", "xml", "zugferd",
+        ] {
+            assert!(
+                !content.contains(word),
+                "{} contains `{word}`",
+                path.display()
+            );
+        }
     }
 }
 
@@ -1692,7 +1902,7 @@ fn init_writes_the_same_brand_path_from_every_directory() {
     assert_eq!(
         fs::read_to_string(sales.join("invoice/template.json"))
             .expect("failed to read template settings"),
-        "{\n  \"brand\": \"../../brand\",\n  \"profile\": \"en16931\",\n  \"type\": \"invoice\"\n}\n"
+        "{\n  \"brand\": \"../../brand\",\n  \"languages\": [\"de\", \"en\"],\n  \"profile\": \"en16931\",\n  \"type\": \"invoice\"\n}\n"
     );
 }
 
@@ -1722,6 +1932,7 @@ fn init_writes_the_settings_of_an_invoice_template_at_every_depth() {
             settings,
             serde_json::json!({
                 "brand": brand_path,
+                "languages": ["de", "en"],
                 "profile": "en16931",
                 "type": "invoice",
             })
@@ -1741,7 +1952,8 @@ fn init_escapes_the_name_of_the_brand() {
     let output = run(init_invoice(&directory, &brand).arg("--compile"));
 
     assert_success(&output);
-    assert!(directory.join("invoice.pdf").is_file());
+    assert!(directory.join("invoice.de.pdf").is_file());
+    assert!(directory.join("invoice.en.pdf").is_file());
 }
 
 #[test]
@@ -1816,7 +2028,7 @@ fn run_local_steps(init: &Output, current_dir: &Path) -> Vec<Vec<String>> {
         shell(r#""$EXE" "$@""#, step);
     }
 
-    assert!(current_dir.join("main.pdf").is_file());
+    assert!(current_dir.join("main.de.pdf").is_file());
 
     publish
         .into_iter()
@@ -1890,6 +2102,14 @@ fn branded_template(parent: &Path) -> PathBuf {
     name_brand(&directory, "../../brand");
 
     directory
+}
+
+/// The text of the first page.
+fn pdf_text(path: &Path) -> String {
+    lopdf::Document::load(path)
+        .expect("failed to load pdf")
+        .extract_text(&[1])
+        .expect("failed to extract text")
 }
 
 /// Writes `template.json` into `directory`.
@@ -2021,10 +2241,7 @@ fn compile_renders_two_brands_with_one_template() {
             .arg("--output")
             .arg(&pdf)));
 
-        let text = lopdf::Document::load(&pdf)
-            .expect("failed to load pdf")
-            .extract_text(&[1])
-            .expect("failed to extract text");
+        let text = pdf_text(&pdf);
 
         assert!(text.contains(name), "expected `{name}`, page text:\n{text}");
     }
@@ -2072,11 +2289,8 @@ fn the_invoice_footer_shows_the_vat_id_or_the_tax_number() {
 
     let repository = repository_invoice();
 
-    for language in ["de.json", "en.json"] {
-        // `compile` only renders German. Writing each language file over
-        // `de.json` is how the English label gets covered.
-        let strings = &repository[Path::new(language)];
-        fs::write(template.join("de.json"), strings).expect("failed to write strings");
+    for language in ["de", "en"] {
+        let strings = &repository[Path::new(&format!("lang/{language}.json"))];
         let strings: serde_json::Value =
             serde_json::from_slice(strings).expect("failed to parse strings");
 
@@ -2092,13 +2306,11 @@ fn the_invoice_footer_shows_the_vat_id_or_the_tax_number() {
             assert_success(&run(document()
                 .arg("compile")
                 .arg(template.join("main.typ"))
+                .args(["--lang", language])
                 .arg("--output")
                 .arg(&pdf)));
 
-            let text = lopdf::Document::load(&pdf)
-                .expect("failed to load pdf")
-                .extract_text(&[1])
-                .expect("failed to extract text");
+            let text = pdf_text(&pdf.with_extension(format!("{language}.pdf")));
 
             for (key, number) in [("vat_id", vat_id), ("tax_number", tax_number)] {
                 let label = strings[key].as_str().expect("missing label");
@@ -2253,6 +2465,8 @@ fn a_misplaced_brand_is_refused_by_every_command() {
 
 #[test]
 fn invalid_settings_are_refused_by_every_command() {
+    const LANGUAGES: &str = "`languages` must list one or more distinct languages";
+
     let temp = temp();
     let template = branded_template(temp.path());
 
@@ -2280,6 +2494,14 @@ fn invalid_settings_are_refused_by_every_command() {
             r#"{"brand":"../../brand","profile":"basic"}"#,
             "`profile` needs `type`",
         ),
+        (
+            r#"{"languages":"de"}"#,
+            "invalid type: string \"de\", expected a sequence",
+        ),
+        (r#"{"languages":[]}"#, LANGUAGES),
+        (r#"{"languages":["de","de"]}"#, LANGUAGES),
+        (r#"{"languages":["DE"]}"#, LANGUAGES),
+        (r#"{"languages":["deu"]}"#, LANGUAGES),
     ] {
         fs::write(template.join("template.json"), settings)
             .expect("failed to write template settings");

@@ -26,18 +26,26 @@ Examples:
   document compile example/main.typ
   document compile example/main.typ --output example.pdf
   document compile documents/sales/invoice/main.typ --brand documents/brand
+  document compile documents/sales/invoice/main.typ --lang en
 ")]
     Compile {
         /// Typst entrypoint.
         input: PathBuf,
 
         /// Output PDF path. Defaults to the input with a .pdf extension.
+        ///
+        /// For a template with `languages` in `template.json`, each PDF has its
+        /// language in the name: `example.pdf` becomes `example.de.pdf`.
         #[arg(short, long)]
         output: Option<PathBuf>,
 
         /// Brand directory to use instead of the one `template.json` names.
         #[arg(long, value_name = "DIRECTORY")]
         brand: Option<PathBuf>,
+
+        /// Render only this language instead of every one `template.json` lists.
+        #[arg(long, value_name = "LANGUAGE")]
+        lang: Option<String>,
     },
 
     /// Create, check, and publish the identity and the logo that templates share.
@@ -80,7 +88,8 @@ pub fn run() -> ExitCode {
             input,
             output,
             brand,
-        } => with_pool(|| compile::run(input, output, brand.as_deref())),
+            lang,
+        } => with_pool(|| compile::run(input, output, brand.as_deref(), lang)),
         Command::Brand { command } => brand::run(command),
         Command::Template { command } => with_pool(|| template::run(command)),
 

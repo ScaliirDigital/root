@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use super::{
-    Data, Error, IDENTITY, Identity, Invoice, Profile,
+    Data, Error, IDENTITY, Identity, Invoice, Profile, Settings,
     engine::{CompileError, Engine, RenderOptions},
     files::Files,
     finalize_pdf,
@@ -25,7 +25,7 @@ fn template_root(name: &str) -> PathBuf {
 ///
 /// Deliberately not a bespoke walker: reading the bundle through the real code
 /// path means these tests also cover which files are excluded from it.
-fn read_template(name: &str) -> (Files, Data) {
+fn read_template(name: &str) -> (Files, Settings, Data) {
     Files::read_template(&template_root(name), "main.typ", None)
         .unwrap_or_else(|error| panic!("{name}: {error}"))
 }
@@ -36,10 +36,10 @@ fn template(name: &str) -> Files {
 
 /// The invoice template with the sample brand, which it needs to render.
 fn invoice() -> Files {
-    let mut files = template("invoice");
+    let (mut files, settings, _) = read_template("invoice");
 
     files
-        .add_brand(&template_root("invoice"), None)
+        .add_brand(&template_root("invoice"), settings.brand.as_deref(), None)
         .unwrap_or_else(|error| panic!("{error}"));
 
     files
@@ -47,7 +47,7 @@ fn invoice() -> Files {
 
 /// The data a template ships for local work.
 fn example_data(name: &str) -> Data {
-    read_template(name).1
+    read_template(name).2
 }
 
 /// The starter template, the one `template init` writes and the container

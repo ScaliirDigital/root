@@ -8,8 +8,9 @@
 //! The module is split by what runs where:
 //!   - [`files`]    what the compiler may see: an immutable, content-addressed
 //!     set of virtual files
-//!   - [`brand`]    the identity and the logo, and `template.json`, which names
-//!     where a template reads them and what kind of document it produces
+//!   - [`template`] the settings in `template.json`: the brand, the languages and
+//!     the kind of document
+//!   - [`brand`]    the identity and the logo, shared by several templates
 //!   - [`engine`]   turning those files plus data into a PDF
 //!   - [`protocol`] the wire format between server and worker
 //!   - [`process`]  the server and child side: worker pool plus one engine per worker
@@ -28,21 +29,31 @@ mod invoice;
 mod process;
 mod profile;
 mod protocol;
+mod template;
 mod zugferd;
 
-pub use brand::{IDENTITY, LOGO, TEMPLATE, brand_from};
+pub use brand::{IDENTITY, LOGO, brand_from};
 pub use engine::{CompileError, Document, Engine, Pdf, RENDERER, RenderOptions};
 pub use files::{Data, Files, MAX_FILE_BYTES, MAX_FILES, parse_data};
 pub use invoice::{Identity, Invoice, factur_x};
-pub use process::{Limits, compile, initialize, run_worker, shutdown, start};
+pub use process::{Limits, compile_each, initialize, run_worker, shutdown, start};
 pub use profile::Profile;
 pub use protocol::Job;
+pub use template::{Settings, TEMPLATE};
+
+use process::compile;
 
 /// Input for rendering a template, published or about to be.
 pub struct RenderRequest {
+    /// Already validated.
     pub files: Files,
+    /// The settings of `files`.
+    pub settings: Settings,
     /// The selected brand. Ignored if the template does not name one.
     pub brand: Option<Files>,
+    /// One of the languages in `settings`, or `None` if they state none.
+    /// [`validate`] covers every language instead.
+    pub lang: Option<String>,
     pub data: Data,
     pub archival: bool,
 }
@@ -51,7 +62,6 @@ pub struct RenderRequest {
 pub struct RenderedDocument {
     pub pdf: Vec<u8>,
     pub archival: bool,
-    pub warnings: Vec<String>,
 }
 
 /// Failures from the core document pipeline, independent of any transport.
@@ -66,44 +76,81 @@ pub enum Error {
     Internal(String),
 }
 
+impl From<CompileError> for Error {
+    fn from(error: CompileError) -> Self {
+        match error {
+            CompileError::Template { errors, warnings } => {
+                Self::TemplateFailed { errors, warnings }
+            }
+            error => Self::Internal(error.to_string()),
+        }
+    }
+}
+
 /// Preview path. No storage, no version and no reproducibility guarantee.
 pub async fn render_adhoc(files: Files, data: Data, limits: Limits) -> Result<Vec<u8>, Error> {
-    files
+    let names_brand = files
         .validate()
+        .and_then(|()| files.names_brand())
         .map_err(|error| Error::InvalidFiles(error.to_string()))?;
 
     let job = Job {
         files,
         data,
         xml: None,
+        names_brand,
         // Live timestamp is fine here: nothing is being archived.
         options: RenderOptions {
             timestamp: None,
             standard: Pdf::Plain,
+            lang: None,
         },
     };
 
-    produce(&job, limits).await.map(|document| document.pdf)
+    Ok(compile(&job, limits).await?.pdf)
 }
 
-/// Renders data against a template and returns the finished PDF.
-///
-/// Publishing runs the same function as its validation and drops the PDF.
-///
-/// Document-specific work belongs here: schema validation, Factur-X generation,
-/// PDF/A selection and `ZUGFeRD` metadata are one pipeline and are deliberately
-/// hidden from the HTTP layer.
+/// Renders data against a template in the language of the request, and returns
+/// the finished PDF.
 pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDocument, Error> {
-    // Structure first: no compiler needed, so it is the cheapest gate.
+    let profile = request.settings.profile;
+    let job = prepare(request)?;
+    let document = compile(&job, limits).await?;
+
+    finalize_pdf(document.pdf, profile).map(|pdf| RenderedDocument {
+        pdf,
+        archival: job.options.standard == Pdf::A3b,
+    })
+}
+
+/// Renders data against a template in every language it states, and returns the
+/// warnings.
+///
+/// Publishing runs this as its validation. Everything except the language is the
+/// same as in [`render`], so it cannot accept what a real render refuses.
+pub async fn validate(request: RenderRequest, limits: Limits) -> Result<Vec<String>, Error> {
+    let languages = request.settings.every_language();
+    let profile = request.settings.profile;
+    let job = prepare(request)?;
+
+    compile_each(job, languages, limits)
+        .await?
+        .into_iter()
+        .map(|Document { pdf, warnings }| finalize_pdf(pdf, profile).map(|_| warnings))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|warnings| warnings.concat())
+}
+
+/// Turns a request into the job that renders it.
+///
+/// Document-specific work belongs here and in [`finalize_pdf`]: schema
+/// validation, Factur-X generation, PDF/A selection and `ZUGFeRD` metadata are
+/// one pipeline and are deliberately hidden from the HTTP layer.
+fn prepare(request: RenderRequest) -> Result<Job, Error> {
     let mut files = request.files;
+    let Settings { brand, profile, .. } = request.settings;
 
-    let (brand_path, profile) = files
-        .validate()
-        .and_then(|()| files.brand_path())
-        .and_then(|path| files.invoice_profile().map(|profile| (path, profile)))
-        .map_err(|error| Error::InvalidFiles(error.to_string()))?;
-
-    if let Some(path) = &brand_path {
+    if let Some(path) = &brand {
         let Some(brand) = &request.brand else {
             return Err(Error::InvalidData(vec![
                 "the template needs a brand: select one with `brand` in the request".to_owned(),
@@ -117,7 +164,7 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
     // invoice before anything is produced from it, and the XML is generated
     // from the same data and identity the page is drawn from, so the two cannot
     // disagree. A template with a profile always names a brand.
-    let xml = match (&brand_path, profile) {
+    let xml = match (&brand, profile) {
         (Some(path), Some(profile)) => {
             let path = format!("{path}/{IDENTITY}");
 
@@ -151,43 +198,29 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
         RenderOptions {
             timestamp: Some(0),
             standard: Pdf::A3b,
+            lang: request.lang,
         }
     } else {
         RenderOptions {
             timestamp: None,
             standard: Pdf::Plain,
+            lang: request.lang,
         }
     };
 
-    let job = Job {
+    Ok(Job {
         files,
         data: request.data,
         xml,
+        names_brand: brand.is_some(),
         options,
-    };
-
-    let Document { pdf, warnings } = produce(&job, limits).await?;
-
-    // Keep metadata finalization as its own boundary. Besides being the natural
-    // separation between renderer output and post-processing, it lets core unit
-    // tests exercise metadata failures without going through HTTP.
-    finalize_pdf(pdf, profile).map(|pdf| RenderedDocument {
-        pdf,
-        archival,
-        warnings,
-    })
-}
-
-/// Runs a job through the sandbox and normalizes engine failures for callers of
-/// the core facade.
-async fn produce(job: &Job, limits: Limits) -> Result<Document, Error> {
-    compile(job, limits).await.map_err(|error| match error {
-        CompileError::Template { errors, warnings } => Error::TemplateFailed { errors, warnings },
-        error => Error::Internal(error.to_string()),
     })
 }
 
 /// Applies document-specific post-processing to an already rendered PDF.
+///
+/// Its own boundary, so that unit tests can exercise metadata failures without
+/// going through HTTP.
 fn finalize_pdf(pdf: Vec<u8>, profile: Option<Profile>) -> Result<Vec<u8>, Error> {
     match profile {
         Some(profile) => zugferd::add_metadata(&pdf, &zugferd::Zugferd::new(profile))

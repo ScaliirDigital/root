@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use typst::{
     Library, LibraryExt,
     diag::{FileError, FileResult},
-    foundations::{Bytes, Datetime, Duration, NativeElement, Repr},
+    foundations::{Bytes, Datetime, Duration, IntoValue, NativeElement, Repr},
     introspection::Introspector,
     pdf::AttachElem,
     syntax::{FileId, RootedPath, Source, VirtualPath, VirtualRoot},
@@ -26,10 +26,7 @@ use typst::{
 use typst_layout::PagedDocument;
 use typst_pdf::{PdfOptions, PdfStandard, PdfStandards, Timestamp};
 
-use crate::core::{
-    brand::{IDENTITY, LOGO, TEMPLATE},
-    files::{Data, Files},
-};
+use crate::core::files::{Data, Files};
 
 /// Identifies the build that produced a document.
 ///
@@ -104,6 +101,9 @@ pub struct RenderOptions {
     /// that on the archival path.
     pub timestamp: Option<i64>,
     pub standard: Pdf,
+    /// The language a template reads from `sys.inputs.lang`. `None` leaves the
+    /// input out.
+    pub lang: Option<String>,
 }
 
 impl Default for RenderOptions {
@@ -111,6 +111,7 @@ impl Default for RenderOptions {
         Self {
             timestamp: Some(0),
             standard: Pdf::Plain,
+            lang: None,
         }
     }
 }
@@ -319,18 +320,21 @@ impl typst::World for Compilation<'_> {
 
 /// Persistent Typst rendering engine.
 ///
-/// Workers keep one engine alive across jobs. The Typst library is built once
-/// per worker, while immutable template state is retained across repeated
-/// renders of the same template.
+/// Workers keep one engine alive across jobs. The Typst library is retained
+/// across repeated renders in the same language, and immutable template state
+/// across repeated renders of the same template.
 pub struct Engine {
     library: LazyHash<Library>,
+    /// The language `library` was built for.
+    lang: Option<String>,
     prepared: Option<(blake3::Hash, Template)>,
 }
 
 impl Default for Engine {
     fn default() -> Self {
         Self {
-            library: LazyHash::new(Library::builder().build()),
+            library: library(None),
+            lang: None,
             prepared: None,
         }
     }
@@ -372,6 +376,11 @@ impl Engine {
             }
         };
 
+        if self.lang != options.lang {
+            self.library = library(options.lang.as_deref());
+            self.lang.clone_from(&options.lang);
+        }
+
         let data = Bytes::new(serde_json::to_vec(data).expect("a json value serializes"));
         let xml = xml.map(|xml| Bytes::from_string(xml.to_owned()));
 
@@ -388,18 +397,8 @@ impl Engine {
         let document = match compiled.output {
             Ok(document) => document,
             Err(errors) => {
-                let mut errors = messages(&errors);
-
-                let names_brand_file = errors
-                    .iter()
-                    .any(|error| error.contains(IDENTITY) || error.contains(LOGO));
-
-                if names_brand_file && matches!(files.declared_brand(), Ok(None)) {
-                    errors.push(format!("to read a brand, add `brand` to `{TEMPLATE}`"));
-                }
-
                 return Err(CompileError::Template {
-                    errors,
+                    errors: messages(&errors),
                     warnings: messages(&compiled.warnings),
                 });
             }
@@ -429,6 +428,16 @@ impl Engine {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Builds the Typst library, whose `sys.inputs` hold the language, if any.
+fn library(lang: Option<&str>) -> LazyHash<Library> {
+    let inputs = lang
+        .map(|lang| ("lang".into(), lang.into_value()))
+        .into_iter()
+        .collect();
+
+    LazyHash::new(Library::builder().with_inputs(inputs).build())
+}
 
 /// Fingerprints the immutable template bundle for the engine-local cache.
 ///
@@ -657,30 +666,6 @@ mod tests {
         assert!(failure(&files).contains("Template"));
     }
 
-    /// A template that names its brand gets the plain error, because the hint
-    /// would not help.
-    #[test]
-    fn hints_at_the_settings_only_without_a_brand() {
-        const HINT: &str = "to read a brand, add `brand` to `template.json`";
-
-        for name in [IDENTITY, LOGO] {
-            let source = format!(r#"#read("../brand/{name}")"#);
-            let mut files = files("main.typ", &[("main.typ", &source)]);
-
-            assert!(failure(&files).contains(HINT));
-
-            files
-                .content
-                .insert(TEMPLATE.to_owned(), br#"{"brand":"../brand"}"#.to_vec());
-
-            assert!(!failure(&files).contains(HINT));
-        }
-
-        let other = files("main.typ", &[("main.typ", r#"#read("gone.png")"#)]);
-
-        assert!(!failure(&other).contains(HINT));
-    }
-
     /// A template that expects an attachment, rendered without one.
     #[test]
     fn reports_a_missing_attachment() {
@@ -902,6 +887,34 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Language
+    // -----------------------------------------------------------------------
+
+    /// One engine serves every language, so none may leak into the next render.
+    #[test]
+    fn supplies_the_language_of_each_render() {
+        let mut engine = Engine::new();
+
+        for (lang, inputs) in [
+            (None, "(:)"),
+            (Some("de"), r#"(lang: "de")"#),
+            (Some("en"), r#"(lang: "en")"#),
+            (None, "(:)"),
+        ] {
+            let source = format!("#assert.eq(sys.inputs, {inputs})");
+            let files = files("main.typ", &[("main.typ", &source)]);
+            let options = RenderOptions {
+                lang: lang.map(ToOwned::to_owned),
+                ..RenderOptions::default()
+            };
+
+            engine
+                .render(&files, &Data::new(), None, &options)
+                .unwrap_or_else(|error| panic!("{lang:?}: {error:?}"));
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Determinism
     // -----------------------------------------------------------------------
 
@@ -913,7 +926,7 @@ mod tests {
 
         let options = RenderOptions {
             timestamp: Some(1_754_870_400),
-            standard: Pdf::Plain,
+            ..RenderOptions::default()
         };
 
         let first = Engine::new()
@@ -933,7 +946,7 @@ mod tests {
     fn falls_back_to_the_current_date() {
         let options = RenderOptions {
             timestamp: None,
-            standard: Pdf::Plain,
+            ..RenderOptions::default()
         };
 
         assert!(today(&options).is_some());
@@ -943,7 +956,7 @@ mod tests {
     fn rejects_a_timestamp_outside_the_representable_range() {
         let options = RenderOptions {
             timestamp: Some(i64::MAX),
-            standard: Pdf::Plain,
+            ..RenderOptions::default()
         };
 
         assert!(today(&options).is_none());
@@ -1033,8 +1046,8 @@ mod tests {
         );
 
         let options = RenderOptions {
-            timestamp: Some(0),
             standard: Pdf::A3b,
+            ..RenderOptions::default()
         };
 
         let error = Engine::new()

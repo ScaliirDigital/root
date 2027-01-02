@@ -7,7 +7,7 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::{
     cli::styles,
-    core::{CompileError, Files, Job, Limits, RenderOptions, TEMPLATE, brand_from, compile},
+    core::{CompileError, Files, Job, Limits, RenderOptions, TEMPLATE, brand_from, compile_each},
     storage::parse_id,
 };
 
@@ -25,11 +25,11 @@ pub(crate) enum Command {
     ///
     /// By convention, the directory contains `main.typ` as its entrypoint,
     /// `example/data.json` as its example data, and `template.json` if it reads a
-    /// brand or produces invoices. It may contain assets and nested component
-    /// directories.
+    /// brand, offers languages, or produces invoices. It may contain assets and
+    /// nested component directories.
     ///
-    /// Only the page is rendered. The data of an invoice is first checked at
-    /// publish.
+    /// Only the page is rendered, in every language of `template.json`. The data
+    /// of an invoice is first checked at publish.
     #[command(after_help = "\
 Examples:
   document template check ./documents/invoice
@@ -61,8 +61,8 @@ Examples:
     ///
     /// All files below the directory are uploaded while preserving their
     /// relative paths. The server stores them only if they render with the
-    /// example data, which is not stored. For a template with the type `invoice`,
-    /// the data must also be a valid invoice.
+    /// example data in every language of `template.json`. The data is not stored.
+    /// For a template with the type `invoice`, it must also be a valid invoice.
     #[command(after_help = "\
 Examples:
   document template publish invoice ./documents/invoice
@@ -177,9 +177,9 @@ Examples:
         /// Brand directory the template reads. It does not have to exist yet.
         ///
         /// Its path relative to the template is written to `template.json`. For
-        /// the invoice template, the file also contains `profile` and `type`. The
-        /// template has to lie below the directory that contains the brand, at
-        /// most 4 levels deep.
+        /// the invoice template, the file also contains `languages`, `profile` and
+        /// `type`. The template has to lie below the directory that contains the
+        /// brand, at most 4 levels deep.
         /// Required for the invoice template.
         #[arg(long, value_name = "DIRECTORY")]
         brand: Option<PathBuf>,
@@ -263,7 +263,7 @@ fn check(
         return fail("entrypoint is not valid utf-8".to_owned());
     };
 
-    let (mut files, data) = match Files::read_template(directory, entrypoint, data) {
+    let (mut files, settings, data) = match Files::read_template(directory, entrypoint, data) {
         Ok(template) => template,
         Err(error) => return fail(error.to_string()),
     };
@@ -272,7 +272,7 @@ fn check(
     let files_count = files.content.len();
     let files_hash = files.hash();
 
-    if let Err(error) = files.add_brand(directory, brand) {
+    if let Err(error) = files.add_brand(directory, settings.brand.as_deref(), brand) {
         return fail(error.to_string());
     }
 
@@ -284,6 +284,7 @@ fn check(
         files,
         data,
         xml: None,
+        names_brand: settings.brand.is_some(),
         options: RenderOptions {
             timestamp: Some(0),
             ..RenderOptions::default()
@@ -301,9 +302,18 @@ fn check(
     // Two states, not three: a template either renders or it does not. A
     // warning is worth printing but does not make the template broken, or the
     // gate would start failing on things nobody chose to fix.
-    match runtime.block_on(compile(&job, Limits::default())) {
-        Ok(document) => {
-            for warning in &document.warnings {
+    match runtime.block_on(compile_each(
+        job,
+        settings.every_language(),
+        Limits::default(),
+    )) {
+        Ok(documents) => {
+            let warnings: Vec<_> = documents
+                .iter()
+                .flat_map(|document| &document.warnings)
+                .collect();
+
+            for warning in &warnings {
                 eprintln!("warning: {warning}");
             }
 
@@ -313,8 +323,11 @@ fn check(
                 name.display(),
                 &files_hash.to_string()[..12],
                 files_count,
-                document.pdf.len(),
-                document.warnings.len(),
+                documents
+                    .iter()
+                    .map(|document| document.pdf.len())
+                    .sum::<usize>(),
+                warnings.len(),
             );
 
             ExitCode::SUCCESS
@@ -335,7 +348,7 @@ fn hash(directory: &Path, entrypoint: &Path) -> ExitCode {
     };
 
     match Files::read_template(directory, entrypoint, None) {
-        Ok((files, _)) => {
+        Ok((files, _, _)) => {
             println!("{}", files.hash());
             ExitCode::SUCCESS
         }
@@ -389,7 +402,7 @@ fn publish(
         );
     };
 
-    let (files, data) = match Files::read_template(directory, entrypoint, data) {
+    let (files, _, data) = match Files::read_template(directory, entrypoint, data) {
         Ok(template) => template,
         Err(error) => return broken(directory, &[error.to_string()], &[]),
     };
@@ -554,10 +567,10 @@ const MINIMAL: &[StarterFile] = starter!("minimal", "example/data.json", "main.t
 
 const INVOICE: &[StarterFile] = starter!(
     "invoice",
-    "de.json",
-    "en.json",
     "example/data.json",
     "format.typ",
+    "lang/de.json",
+    "lang/en.json",
     "layout.typ",
     "main.typ",
     "template.json",
@@ -675,7 +688,7 @@ fn init(directory: &Path, template: Starter, compile: bool, brand: Option<&Path>
 
         let output = directory.join(format!("{name}.pdf"));
 
-        if crate::cli::compile::run(main.clone(), Some(output), None) != ExitCode::SUCCESS {
+        if crate::cli::compile::run(main.clone(), Some(output), None, None) != ExitCode::SUCCESS {
             return ExitCode::FAILURE;
         }
     }
