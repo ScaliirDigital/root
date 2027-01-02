@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     cli::styles,
-    core::{CompileError, Files, Job, Limits, Pdf, RenderOptions, compile_each},
+    core::{Files, Limits, RenderRequest, render_each},
 };
 
 pub fn run(
@@ -44,7 +44,7 @@ async fn run_async(
     // The parent of a bare `main.typ` is empty, which no file system call takes.
     let directory = Path::new(".").join(directory);
 
-    let (mut files, settings, data) = match Files::read_template(&directory, entrypoint, None) {
+    let (files, settings, data) = match Files::read_template(&directory, entrypoint, None) {
         Ok(template) => template,
         Err(error) => {
             eprintln!("error: {error}");
@@ -65,34 +65,33 @@ async fn run_async(
         }
     };
 
-    if let Err(error) = files.add_brand(&directory, settings.brand.as_deref(), brand) {
-        eprintln!("error: {error}");
-        return ExitCode::FAILURE;
-    }
-
-    let job = Job {
-        files,
-        data,
-        xml: None,
-        names_brand: settings.brand.is_some(),
-        options: RenderOptions {
-            timestamp: None,
-            standard: Pdf::Plain,
-            lang: None,
-        },
+    let brand = match Files::select_brand(&directory, settings.brand.as_deref(), brand) {
+        Ok(brand) => brand,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
     };
 
-    let documents = match compile_each(job, languages.clone(), Limits::default()).await {
+    let request = RenderRequest {
+        files,
+        settings,
+        brand,
+        lang: None,
+        data,
+        archival: false,
+        timestamp: None,
+    };
+
+    let documents = match render_each(request, languages.clone(), Limits::default()).await {
         Ok(documents) => documents,
-        Err(CompileError::Template { errors, .. }) => {
+        Err(error) => {
+            let (errors, _) = error.into_messages();
+
             for error in &errors {
                 eprintln!("error: {error}");
             }
 
-            return ExitCode::FAILURE;
-        }
-        Err(error) => {
-            eprintln!("error: {error}");
             return ExitCode::FAILURE;
         }
     };

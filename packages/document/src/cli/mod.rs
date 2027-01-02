@@ -21,6 +21,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Render a Typst template into PDF.
+    ///
+    /// For a template with the type `invoice` in `template.json`, the example data
+    /// must be a valid invoice of its profile, and the PDF is the one the server
+    /// renders, with the XML attached.
     #[command(after_help = "\
 Examples:
   document compile example/main.typ

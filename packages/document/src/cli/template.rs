@@ -7,7 +7,7 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::{
     cli::styles,
-    core::{CompileError, Files, Job, Limits, RenderOptions, TEMPLATE, brand_from, compile_each},
+    core::{Files, Limits, RenderRequest, TEMPLATE, brand_from, render_each},
     storage::parse_id,
 };
 
@@ -28,8 +28,9 @@ pub(crate) enum Command {
     /// brand, offers languages, or produces invoices. It may contain assets and
     /// nested component directories.
     ///
-    /// Only the page is rendered, in every language of `template.json`. The data
-    /// of an invoice is first checked at publish.
+    /// Renders the example data in every language of `template.json`. For a
+    /// template with the type `invoice`, the data must also be a valid invoice of
+    /// its profile, and the XML is attached. Nothing is sent to a server.
     #[command(after_help = "\
 Examples:
   document template check ./documents/invoice
@@ -263,32 +264,30 @@ fn check(
         return fail("entrypoint is not valid utf-8".to_owned());
     };
 
-    let (mut files, settings, data) = match Files::read_template(directory, entrypoint, data) {
+    let (files, settings, data) = match Files::read_template(directory, entrypoint, data) {
         Ok(template) => template,
         Err(error) => return fail(error.to_string()),
     };
 
-    // Before the brand is added: it is not part of what gets published.
+    let languages = settings.every_language();
     let files_count = files.content.len();
     let files_hash = files.hash();
 
-    if let Err(error) = files.add_brand(directory, settings.brand.as_deref(), brand) {
-        return fail(error.to_string());
-    }
+    let brand = match Files::select_brand(directory, settings.brand.as_deref(), brand) {
+        Ok(brand) => brand,
+        Err(error) => return fail(error.to_string()),
+    };
 
     // A fixed timestamp: a template that only renders with a live one is a
-    // defect, and this is where it surfaces. Only the page is checked here --
-    // publishing also checks what `template.json` asks for, such as the invoice
-    // data and its XML.
-    let job = Job {
+    // defect, and this is where it surfaces.
+    let request = RenderRequest {
         files,
+        settings,
+        brand,
+        lang: None,
         data,
-        xml: None,
-        names_brand: settings.brand.is_some(),
-        options: RenderOptions {
-            timestamp: Some(0),
-            ..RenderOptions::default()
-        },
+        archival: false,
+        timestamp: Some(0),
     };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -302,11 +301,7 @@ fn check(
     // Two states, not three: a template either renders or it does not. A
     // warning is worth printing but does not make the template broken, or the
     // gate would start failing on things nobody chose to fix.
-    match runtime.block_on(compile_each(
-        job,
-        settings.every_language(),
-        Limits::default(),
-    )) {
+    match runtime.block_on(render_each(request, languages, Limits::default())) {
         Ok(documents) => {
             let warnings: Vec<_> = documents
                 .iter()
@@ -332,8 +327,10 @@ fn check(
 
             ExitCode::SUCCESS
         }
-        Err(CompileError::Template { errors, warnings }) => broken(name, &errors, &warnings),
-        Err(error) => fail(error.to_string()),
+        Err(error) => {
+            let (errors, warnings) = error.into_messages();
+            broken(name, &errors, &warnings)
+        }
     }
 }
 

@@ -278,11 +278,7 @@ pub async fn publish_template(
 
     let (errors, warnings) = match validated {
         Ok(warnings) => (Vec::new(), warnings),
-        Err(core::Error::TemplateFailed { errors, warnings }) => (errors, warnings),
-        Err(core::Error::InvalidData(problems)) => (problems, Vec::new()),
-        Err(core::Error::InvalidFiles(message) | core::Error::Internal(message)) => {
-            (vec![message], Vec::new())
-        }
+        Err(error) => error.into_messages(),
     };
 
     let response = PublishResponse {
@@ -462,6 +458,7 @@ async fn load(
         lang,
         data: request.data,
         archival: request.archival,
+        timestamp: None,
     })
 }
 

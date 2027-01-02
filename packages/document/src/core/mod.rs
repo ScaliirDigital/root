@@ -36,12 +36,12 @@ pub use brand::{IDENTITY, LOGO, brand_from};
 pub use engine::{CompileError, Document, Engine, Pdf, RENDERER, RenderOptions};
 pub use files::{Data, Files, MAX_FILE_BYTES, MAX_FILES, parse_data};
 pub use invoice::{Identity, Invoice, factur_x};
-pub use process::{Limits, compile_each, initialize, run_worker, shutdown, start};
+pub use process::{Limits, initialize, run_worker, shutdown, start};
 pub use profile::Profile;
-pub use protocol::Job;
 pub use template::{Settings, TEMPLATE};
 
-use process::compile;
+use process::{compile, compile_each};
+use protocol::Job;
 
 /// Input for rendering a template, published or about to be.
 pub struct RenderRequest {
@@ -52,10 +52,12 @@ pub struct RenderRequest {
     /// The selected brand. Ignored if the template does not name one.
     pub brand: Option<Files>,
     /// One of the languages in `settings`, or `None` if they state none.
-    /// [`validate`] covers every language instead.
+    /// [`render_each`] and [`validate`] ignore it.
     pub lang: Option<String>,
     pub data: Data,
     pub archival: bool,
+    /// Unix timestamp of a document that is not archival. `None` means now.
+    pub timestamp: Option<i64>,
 }
 
 /// A finished document plus the persistence guarantee it requires.
@@ -74,6 +76,17 @@ pub enum Error {
     },
     InvalidData(Vec<String>),
     Internal(String),
+}
+
+impl Error {
+    /// The errors and the warnings to show to the author of a template.
+    pub fn into_messages(self) -> (Vec<String>, Vec<String>) {
+        match self {
+            Self::TemplateFailed { errors, warnings } => (errors, warnings),
+            Self::InvalidData(problems) => (problems, Vec::new()),
+            Self::InvalidFiles(message) | Self::Internal(message) => (vec![message], Vec::new()),
+        }
+    }
 }
 
 impl From<CompileError> for Error {
@@ -123,22 +136,40 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
     })
 }
 
-/// Renders data against a template in every language it states, and returns the
-/// warnings.
+/// Renders data against a template in each of `languages`, and returns the
+/// finished documents in this order.
 ///
-/// Publishing runs this as its validation. Everything except the language is the
-/// same as in [`render`], so it cannot accept what a real render refuses.
-pub async fn validate(request: RenderRequest, limits: Limits) -> Result<Vec<String>, Error> {
-    let languages = request.settings.every_language();
+/// Everything except the language is the same as in [`render`].
+pub async fn render_each(
+    request: RenderRequest,
+    languages: Vec<Option<String>>,
+    limits: Limits,
+) -> Result<Vec<Document>, Error> {
     let profile = request.settings.profile;
     let job = prepare(request)?;
 
     compile_each(job, languages, limits)
         .await?
         .into_iter()
-        .map(|Document { pdf, warnings }| finalize_pdf(pdf, profile).map(|_| warnings))
-        .collect::<Result<Vec<_>, _>>()
-        .map(|warnings| warnings.concat())
+        .map(|Document { pdf, warnings }| {
+            finalize_pdf(pdf, profile).map(|pdf| Document { pdf, warnings })
+        })
+        .collect()
+}
+
+/// Renders data against a template in every language it states, and returns the
+/// warnings.
+///
+/// Publishing runs this as its validation. It cannot accept what a real render
+/// refuses, because both take the same steps.
+pub async fn validate(request: RenderRequest, limits: Limits) -> Result<Vec<String>, Error> {
+    let languages = request.settings.every_language();
+    let documents = render_each(request, languages, limits).await?;
+
+    Ok(documents
+        .into_iter()
+        .flat_map(|document| document.warnings)
+        .collect())
 }
 
 /// Turns a request into the job that renders it.
@@ -202,7 +233,7 @@ fn prepare(request: RenderRequest) -> Result<Job, Error> {
         }
     } else {
         RenderOptions {
-            timestamp: None,
+            timestamp: request.timestamp,
             standard: Pdf::Plain,
             lang: request.lang,
         }
