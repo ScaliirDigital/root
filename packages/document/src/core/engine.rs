@@ -12,7 +12,6 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use serde::Serialize;
 use typst::{
     Library, LibraryExt,
     diag::{FileError, FileResult},
@@ -29,7 +28,7 @@ use typst_pdf::{PdfOptions, PdfStandard, PdfStandards, Timestamp};
 
 use crate::core::{
     brand::{IDENTITY, LOGO, TEMPLATE},
-    files::{Files, REQUEST},
+    files::{Data, Files},
 };
 
 /// Identifies the build that produced a document.
@@ -76,7 +75,7 @@ static FONTS: LazyLock<Fonts> = LazyLock::new(|| {
     }
 });
 
-/// The generated XML, which the host injects beside the request.
+/// The generated XML, which the host injects in a directory beside the entrypoint.
 const XML: &str = "__data/factur-x.xml";
 
 /// The name under which a reader looks for the XML.
@@ -187,7 +186,7 @@ struct Template {
     /// The content of [`ENTRY`].
     entry: Source,
     main: FileId,
-    request: FileId,
+    data: FileId,
     xml: FileId,
     sources: HashMap<FileId, Source>,
     binaries: HashMap<FileId, Bytes>,
@@ -229,7 +228,7 @@ impl Template {
         Ok(Self {
             entry: Source::new(*ENTRY, entry(main, xml)),
             main,
-            request: file_id(&directory, &files.beside_entrypoint(REQUEST))?,
+            data: file_id(&directory, &files.example_path())?,
             xml,
             directory,
             sources,
@@ -242,11 +241,6 @@ impl Template {
     }
 }
 
-#[derive(Serialize)]
-struct Request<'a> {
-    data: Option<&'a serde_json::Value>,
-}
-
 /// One Typst compilation.
 ///
 /// The prepared template and Typst library are shared between renders.
@@ -255,7 +249,7 @@ struct Request<'a> {
 struct Compilation<'a> {
     library: &'a LazyHash<Library>,
     template: &'a Template,
-    request: Bytes,
+    data: Bytes,
     xml: Option<Bytes>,
     today: Option<Datetime>,
 }
@@ -290,8 +284,9 @@ impl typst::World for Compilation<'_> {
     }
 
     fn file(&self, id: FileId) -> FileResult<Bytes> {
-        if id == self.template.request {
-            return Ok(self.request.clone());
+        // First, so that the data of the request wins over a file at this path.
+        if id == self.template.data {
+            return Ok(self.data.clone());
         }
 
         if id == self.template.xml {
@@ -347,9 +342,9 @@ impl Engine {
         Self::default()
     }
 
-    /// Renders `files` with request data exposed as virtual in-memory files.
+    /// Renders `files` with `data` and `xml` exposed as virtual in-memory files.
     ///
-    /// The request data never becomes Typst syntax and never touches disk.
+    /// The data never becomes Typst syntax and never touches disk.
     ///
     /// # Errors
     ///
@@ -360,7 +355,7 @@ impl Engine {
     pub fn render(
         &mut self,
         files: &Files,
-        data: Option<&serde_json::Value>,
+        data: &Data,
         xml: Option<&str>,
         options: &RenderOptions,
     ) -> Result<Document, CompileError> {
@@ -377,15 +372,13 @@ impl Engine {
             }
         };
 
-        let request =
-            Bytes::new(serde_json::to_vec(&Request { data }).expect("a json value serializes"));
-
+        let data = Bytes::new(serde_json::to_vec(data).expect("a json value serializes"));
         let xml = xml.map(|xml| Bytes::from_string(xml.to_owned()));
 
         let compilation = Compilation {
             library: &self.library,
             template,
-            request,
+            data,
             xml,
             today: today(options),
         };
@@ -605,11 +598,16 @@ mod tests {
     }
 
     fn render(files: &Files) -> Result<Document, CompileError> {
-        Engine::new().render(files, None, None, &RenderOptions::default())
+        Engine::new().render(files, &Data::new(), None, &RenderOptions::default())
     }
 
     fn render_invoice(files: &Files) -> Result<Document, CompileError> {
-        Engine::new().render(files, None, Some("<invoice/>"), &RenderOptions::default())
+        Engine::new().render(
+            files,
+            &Data::new(),
+            Some("<invoice/>"),
+            &RenderOptions::default(),
+        )
     }
 
     /// The names of all attachments, sorted.
@@ -703,7 +701,12 @@ mod tests {
         );
 
         Engine::new()
-            .render(&files, None, Some("<invoice/>"), &RenderOptions::default())
+            .render(
+                &files,
+                &Data::new(),
+                Some("<invoice/>"),
+                &RenderOptions::default(),
+            )
             .expect("attachment is available to the template");
     }
 
@@ -810,20 +813,6 @@ mod tests {
         assert_eq!(attachments(&with_xml), ["factur-x.xml", "terms.txt"]);
     }
 
-    #[test]
-    fn supplies_only_the_data_in_the_request() {
-        let files = files(
-            "main.typ",
-            &[(
-                "main.typ",
-                r#"#assert.eq(json("__data/request.json").keys(), ("data",))"#,
-            )],
-        );
-
-        render(&files).expect("render without xml");
-        render_invoice(&files).expect("render with xml");
-    }
-
     /// The generated file does not show in the errors of a template.
     #[test]
     fn reports_the_same_errors_with_and_without_xml() {
@@ -876,6 +865,43 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Data
+    // -----------------------------------------------------------------------
+
+    /// The data of the request wins over a file at this path.
+    #[test]
+    fn supplies_the_data_beside_the_entrypoint() {
+        let data = Data::from_iter([("title".to_owned(), "Given".into())]);
+        let source = r#"#assert.eq(json("example/data.json"), (title: "Given"))"#;
+
+        for (entrypoint, example) in [
+            ("main.typ", "example/data.json"),
+            ("src/main.typ", "src/example/data.json"),
+        ] {
+            for files in [
+                files(entrypoint, &[(entrypoint, source)]),
+                files(entrypoint, &[(entrypoint, source), (example, "{}")]),
+            ] {
+                for xml in [None, Some("<invoice/>")] {
+                    Engine::new()
+                        .render(&files, &data, xml, &RenderOptions::default())
+                        .unwrap_or_else(|error| panic!("{entrypoint}, {xml:?}: {error:?}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn supplies_no_request_file() {
+        let files = files(
+            "main.typ",
+            &[("main.typ", r#"#json("__data/request.json")"#)],
+        );
+
+        assert!(failure(&files).contains("file not found"));
+    }
+
+    // -----------------------------------------------------------------------
     // Determinism
     // -----------------------------------------------------------------------
 
@@ -891,11 +917,11 @@ mod tests {
         };
 
         let first = Engine::new()
-            .render(&files, None, None, &options)
+            .render(&files, &Data::new(), None, &options)
             .expect("render");
 
         let second = Engine::new()
-            .render(&files, None, None, &options)
+            .render(&files, &Data::new(), None, &options)
             .expect("render");
 
         assert_eq!(first.pdf, second.pdf);
@@ -968,11 +994,11 @@ mod tests {
         let mut engine = Engine::new();
 
         let first = engine
-            .render(&bundle, None, None, &RenderOptions::default())
+            .render(&bundle, &Data::new(), None, &RenderOptions::default())
             .expect("first render");
 
         let second = engine
-            .render(&bundle, None, None, &RenderOptions::default())
+            .render(&bundle, &Data::new(), None, &RenderOptions::default())
             .expect("second render");
 
         assert_eq!(first.pdf, second.pdf);
@@ -981,7 +1007,7 @@ mod tests {
         let other = files("main.typ", &[("main.typ", "different")]);
 
         let third = engine
-            .render(&other, None, None, &RenderOptions::default())
+            .render(&other, &Data::new(), None, &RenderOptions::default())
             .expect("third render");
 
         assert_ne!(second.pdf, third.pdf);
@@ -1012,7 +1038,7 @@ mod tests {
         };
 
         let error = Engine::new()
-            .render(&bundle, None, None, &options)
+            .render(&bundle, &Data::new(), None, &options)
             .err()
             .expect("export must fail");
 

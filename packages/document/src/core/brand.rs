@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::core::{
     engine::is_svg,
-    files::{DATA, Files, FilesError, VirtualPath, collect},
+    files::{Data, Files, FilesError, RESERVED, VirtualPath, collect, parse_data},
     invoice::Identity,
     profile::Profile,
 };
@@ -111,7 +111,7 @@ pub fn brand_from(directory: &Path, brand: &Path) -> Result<String, FilesError> 
 
         if !(1..=MAX_LEVELS).contains(&levels)
             || template.starts_with(root.join(name))
-            || name == DATA
+            || name == RESERVED
         {
             return None;
         }
@@ -126,16 +126,45 @@ impl Files {
     /// Reads the template in `directory` and applies the checks of the server, so
     /// a template that passes here can also be published. The brand is not read.
     ///
+    /// The example data is not part of the files. It is returned beside them, or
+    /// else the content of the file `data`, if given. Without either, the data is
+    /// empty.
+    ///
     /// # Errors
     ///
     /// The errors of [`Files::read_dir`], [`Files::validate`], and
-    /// [`Files::brand_path`].
-    pub fn read_template(directory: &Path, entrypoint: &str) -> Result<Self, FilesError> {
-        let files = Self::read_dir(directory, entrypoint)?;
+    /// [`Files::brand_path`], and [`FilesError::Brand`] for invalid example data,
+    /// even if `data` is given, and for a file `data` that is unreadable or
+    /// invalid.
+    pub fn read_template(
+        directory: &Path,
+        entrypoint: &str,
+        data: Option<&Path>,
+    ) -> Result<(Self, Data), FilesError> {
+        let mut files = Self::read_dir(directory, entrypoint)?;
+        let path = files.example_path();
+        let example = files.content.remove(&path);
+
         files.validate()?;
         files.brand_path()?;
 
-        Ok(files)
+        let parse =
+            |path: &Path, bytes: &[u8]| parse_data(bytes).map_err(|problem| invalid(path, problem));
+
+        let example = match example {
+            Some(bytes) => parse(Path::new(&path), &bytes)?,
+            None => Data::new(),
+        };
+
+        let data = match data {
+            Some(path) => {
+                let bytes = fs::read(path).map_err(|error| invalid(path, error.to_string()))?;
+                parse(path, &bytes)?
+            }
+            None => example,
+        };
+
+        Ok((files, data))
     }
 
     /// The checked content of `template.json`, or the default without the file.
@@ -191,7 +220,7 @@ impl Files {
         path.file_name()
             .and_then(|name| name.to_str())
             .filter(|name| {
-                *name != DATA
+                *name != RESERVED
                     && (1..=MAX_LEVELS).contains(&levels)
                     && path.components().count() == levels + 1
             })
@@ -311,7 +340,7 @@ fn misplaced(brand: &str) -> FilesError {
         Path::new(brand),
         format!(
             "`brand` in `{TEMPLATE}` must lead 1 to {MAX_LEVELS} levels above the template \
-             directory and then into exactly one directory that is not named `{DATA}`"
+             directory and then into exactly one directory that is not named `{RESERVED}`"
         ),
     )
 }

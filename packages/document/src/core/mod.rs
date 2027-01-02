@@ -32,7 +32,7 @@ mod zugferd;
 
 pub use brand::{IDENTITY, LOGO, TEMPLATE, brand_from};
 pub use engine::{CompileError, Document, Engine, Pdf, RENDERER, RenderOptions};
-pub use files::{Files, MAX_FILE_BYTES, MAX_FILES, REQUEST};
+pub use files::{Data, Files, MAX_FILE_BYTES, MAX_FILES, parse_data};
 pub use invoice::{Identity, Invoice, factur_x};
 pub use process::{Limits, compile, initialize, run_worker, shutdown, start};
 pub use profile::Profile;
@@ -43,7 +43,7 @@ pub struct RenderRequest {
     pub files: Files,
     /// The selected brand. Ignored if the template does not name one.
     pub brand: Option<Files>,
-    pub data: serde_json::Value,
+    pub data: Data,
     pub archival: bool,
 }
 
@@ -67,18 +67,14 @@ pub enum Error {
 }
 
 /// Preview path. No storage, no version and no reproducibility guarantee.
-pub async fn render_adhoc(
-    files: Files,
-    data: serde_json::Value,
-    limits: Limits,
-) -> Result<Vec<u8>, Error> {
+pub async fn render_adhoc(files: Files, data: Data, limits: Limits) -> Result<Vec<u8>, Error> {
     files
         .validate()
         .map_err(|error| Error::InvalidFiles(error.to_string()))?;
 
     let job = Job {
         files,
-        data: Some(data),
+        data,
         xml: None,
         // Live timestamp is fine here: nothing is being archived.
         options: RenderOptions {
@@ -134,7 +130,7 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
             let identity: Identity = serde_json::from_slice(identity)
                 .map_err(|error| Error::Internal(format!("`{path}`: {error}")))?;
 
-            let invoice: Invoice = serde_json::from_value(request.data.clone())
+            let invoice: Invoice = serde_json::from_value(request.data.clone().into())
                 .map_err(|error| Error::InvalidData(vec![error.to_string()]))?;
 
             invoice
@@ -165,7 +161,7 @@ pub async fn render(request: RenderRequest, limits: Limits) -> Result<RenderedDo
 
     let job = Job {
         files,
-        data: Some(request.data),
+        data: request.data,
         xml,
         options,
     };

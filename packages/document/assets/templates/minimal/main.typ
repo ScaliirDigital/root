@@ -1,7 +1,6 @@
-// Render data is injected by the host as an in-memory virtual file. No
+// The example data, which the data of the document replaces in a render. No
 // fallback on purpose: missing or malformed data must fail here.
-#let request = json("__data/request.json")
-#let data = request.data
+#let data = json("example/data.json")
 
 #set page(paper: "a4", margin: 3cm)
 #set text(font: "Roboto", size: 12pt)

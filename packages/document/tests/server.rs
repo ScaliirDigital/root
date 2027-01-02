@@ -390,21 +390,32 @@ fn publish_with(service: &Service, template_id: &str, directory: &Path, args: &[
         .args(args))
 }
 
-/// Publishes a template straight to the server. The CLI checks the same rules
-/// before it sends.
+/// Publishes a template straight to the server, validated with `request`. The
+/// CLI checks the same rules before it sends.
 fn publish_files(
     service: &Service,
     template_id: &str,
     entrypoint: &str,
-    fixture: &str,
+    request: &serde_json::Value,
     files: &[(&str, &str)],
 ) -> reqwest::blocking::Response {
-    let form = files.iter().fold(
-        reqwest::blocking::multipart::Form::new()
-            .text("entrypoint", entrypoint.to_owned())
-            .text("fixture", fixture.to_owned()),
-        |form, (name, content)| form.part("file", file_part(name, content)),
-    );
+    let mut data = request.clone();
+    let brand = data
+        .as_object_mut()
+        .expect("the request is not an object")
+        .remove("brand");
+
+    let mut form = reqwest::blocking::multipart::Form::new()
+        .text("entrypoint", entrypoint.to_owned())
+        .text("data", data.to_string());
+
+    if let Some(brand) = brand {
+        form = form.text("brand", brand.to_string());
+    }
+
+    for (name, content) in files {
+        form = form.part("file", file_part(name, content));
+    }
 
     post_multipart(service, &format!("/templates/{template_id}"), form)
 }
@@ -424,14 +435,14 @@ fn publish_invoice(service: &Service, template_id: &str) -> TempDir {
     brand
 }
 
-/// The request the invoice template ships for local work: whatever renders in
-/// an editor has to render on the server too.
+/// The data the invoice template ships for local work: whatever renders in an
+/// editor has to render on the server too.
 fn invoice_request() -> serde_json::Value {
     serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/assets/templates/invoice/__data/request.json"
+        "/assets/templates/invoice/example/data.json"
     )))
-    .expect("the example request must be json")
+    .expect("the example data must be json")
 }
 
 fn branded_invoice_request(brand_id: &str, version: u32) -> serde_json::Value {
@@ -529,7 +540,7 @@ fn publish_own_invoice(service: &Service, source: &str) -> reqwest::blocking::Re
         service,
         "own",
         "src/main.typ",
-        &branded_invoice_request("acme", 1).to_string(),
+        &branded_invoice_request("acme", 1),
         &[
             ("src/main.typ", source),
             (
@@ -736,21 +747,21 @@ fn invalid_template_is_rejected_at_publish() {
 }
 
 #[test]
-fn malformed_request_json_is_rejected_at_publish() {
+fn malformed_example_data_is_rejected_at_publish() {
     let service = Service::start();
     let (_temp, directory) = initialized_template("broken-json");
 
     fs::write(
-        directory.join("__data/request.json"),
+        directory.join("example/data.json"),
         b"{ definitely not json",
     )
-    .expect("failed to corrupt request");
+    .expect("failed to corrupt example data");
 
     let output = publish(&service, "broken-json", &directory, None);
 
     assert!(
         !output.status.success(),
-        "malformed request JSON must not publish"
+        "malformed example data must not publish"
     );
 }
 
@@ -892,6 +903,7 @@ fn a_logo_is_stored_without_decoding_it() {
 fn one_invoice_template_renders_with_two_brands() {
     const FIRST: &str = "Example Company Ltd";
     const SECOND: &str = "Another Company Ltd";
+    const NUMBER: &str = "2026-0815";
 
     let service = Service::start();
     let directory = publish_invoice(&service, "invoice");
@@ -907,10 +919,13 @@ fn one_invoice_template_renders_with_two_brands() {
     ));
 
     for (brand_id, selected, not_selected) in [("acme", FIRST, SECOND), ("other", SECOND, FIRST)] {
-        let request = branded_invoice_request(brand_id, 1);
+        // Not the number of the example, which must not show in a render.
+        let mut request = branded_invoice_request(brand_id, 1);
+        request["number"] = NUMBER.into();
         let (page, xml) = page_and_xml(render(&service, "invoice", &request));
 
         for content in [page, xml] {
+            assert!(content.contains(NUMBER), "no `{NUMBER}` in:\n{content}");
             assert!(content.contains(selected), "no `{selected}` in:\n{content}");
             assert!(
                 !content.contains(not_selected),
@@ -997,7 +1012,7 @@ fn a_letter_shows_the_selected_identity_and_logo() {
         &service,
         "letter",
         "main.typ",
-        r#"{"data":{},"brand":{"id":"acme","version":1}}"#,
+        &serde_json::json!({ "brand": { "id": "acme", "version": 1 } }),
         &[
             (
                 "main.typ",
@@ -1014,7 +1029,6 @@ fn a_letter_shows_the_selected_identity_and_logo() {
 
     for (brand_id, is_other) in [("acme", false), ("other", true)] {
         let request = serde_json::json!({
-            "data": {},
             "brand": { "id": brand_id, "version": 1 },
         });
         let response = render(&service, "letter", &request);
@@ -1056,7 +1070,8 @@ fn a_template_without_a_brand_ignores_the_one_in_the_request() {
         &service,
         "example",
         &serde_json::json!({
-            "data": { "title": "Hello", "message": "No brand." },
+            "title": "Hello",
+            "message": "No brand.",
             "brand": { "id": "nobody", "version": 1 },
         }),
     );
@@ -1107,14 +1122,14 @@ fn invalid_settings_are_refused_at_publish() {
         (
             r#"{"brand":"../../brand"}"#,
             "src/__data/request.json",
-            "which is reserved for the data of a request",
+            "which is reserved for `document`",
         ),
     ] {
         let response = publish_files(
             &service,
             "invalid",
             "main.typ",
-            r#"{"data":{},"brand":{"id":"acme","version":1}}"#,
+            &serde_json::json!({ "brand": { "id": "acme", "version": 1 } }),
             &[
                 ("main.typ", TRIVIAL),
                 ("template.json", settings),
@@ -1176,9 +1191,9 @@ fn a_failed_validation_stores_no_version() {
     let temp = tempfile::tempdir().expect("failed to create data directory");
     let invalid = temp.path().join("invalid.json");
     let mut request = invoice_request();
-    request["data"]["currency"] = "EURO".into();
-    request["data"]["issued"] = "30.07.2026".into();
-    fs::write(&invalid, request.to_string()).expect("failed to write request");
+    request["currency"] = "EURO".into();
+    request["issued"] = "30.07.2026".into();
+    fs::write(&invalid, request.to_string()).expect("failed to write data");
 
     for (args, reasons) in [
         (&[][..], &["the template needs a brand"][..]),
@@ -1226,38 +1241,172 @@ fn a_successful_validation_stores_neither_pdf_nor_brand() {
     assert!(!service.data.path().join("artifacts").exists());
 }
 
+// -----------------------------------------------------------------------------
+// Data
+// -----------------------------------------------------------------------------
+
 #[test]
-fn the_brand_option_replaces_the_brand_in_the_example_request() {
+fn a_malformed_field_is_rejected_at_publish() {
     let service = Service::start();
-    let _brand = publish_sample_brand(&service, "acme");
 
-    let temp = tempfile::tempdir().expect("failed to create data directory");
-    let data = temp.path().join("request.json");
-    fs::write(&data, branded_invoice_request("nobody", 1).to_string())
-        .expect("failed to write request");
+    for (field, value, problem) in [
+        ("data", "{ nope", "key must be a string"),
+        ("data", "[]", "invalid type: sequence"),
+        ("data", r#"{"archival":true}"#, "`archival` is reserved"),
+        ("data", r#"{"brand":{}}"#, "`brand` is reserved"),
+        ("data", r#"{"lang":"de"}"#, "`lang` is reserved"),
+        ("archival", r#""yes""#, "invalid type: string"),
+        ("archival", "null", "invalid type: null"),
+        ("brand", r#"{"id":"acme"}"#, "missing field `version`"),
+        ("brand", "null", "invalid type: null"),
+    ] {
+        let form = reqwest::blocking::multipart::Form::new()
+            .text(field, value)
+            .part("file", file_part("main.typ", TRIVIAL));
+        let response = post_multipart(&service, "/templates/example", form);
 
-    assert_success(&publish_with(
-        &service,
-        "invoice",
-        &invoice_directory(),
-        &["--data", path_str(&data), "--brand", "acme@1"],
-    ));
+        assert_eq!(response.status(), 400, "{field}: {value}");
+
+        let body: serde_json::Value = response.json().expect("the response is not JSON");
+        let error = body["errors"][0].as_str().expect("no error message");
+
+        assert!(
+            error.starts_with(&format!("field `{field}`: {problem}")),
+            "{field}: {value}: {error}"
+        );
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+/// The data of the render would take its place, so it would have no effect.
+#[test]
+fn example_data_among_the_files_is_rejected() {
+    let service = Service::start();
+
+    for path in ["/render", "/templates/example"] {
+        let form = reqwest::blocking::multipart::Form::new()
+            .text("data", "{}")
+            .text("entrypoint", "src/main.typ")
+            .part("file", file_part("src/main.typ", TRIVIAL))
+            .part("file", file_part("src/example/data.json", "{}"));
+        let response = post_multipart(&service, path, form);
+
+        assert_eq!(response.status(), 400, "{path}");
+        assert_eq!(
+            response
+                .json::<serde_json::Value>()
+                .expect("the response is not JSON"),
+            serde_json::json!({
+                "errors": ["`src/example/data.json` is not part of a template: \
+                            send the data in the field `data`"]
+            }),
+            "{path}"
+        );
+    }
+
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+/// Two IDs, because publishing identical content under one ID returns the
+/// existing manifest instead of writing a new one.
+#[test]
+fn example_data_is_no_part_of_the_published_template() {
+    let service = Service::start();
+    let temp = tempfile::tempdir().expect("failed to create template directory");
+    let example = temp.path().join("example");
+
+    fs::write(temp.path().join("main.typ"), TRIVIAL).expect("failed to write template");
+    fs::create_dir(&example).expect("failed to create example directory");
+    fs::write(example.join("data.json"), r#"{"title":"Example"}"#)
+        .expect("failed to write example data");
+    assert_success(&publish(&service, "with", temp.path(), None));
+
+    fs::remove_dir_all(&example).expect("failed to remove example directory");
+    assert_success(&publish(&service, "without", temp.path(), None));
+
+    let [with, without] =
+        ["with", "without"].map(|id| get_json(&service, &format!("/templates/{id}/1")));
+
+    for manifest in [&with, &without] {
+        let files = manifest["files"].as_object().expect("no files");
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["main.typ"]);
+    }
+
+    assert!(with["content_hash"].is_string());
+    assert_eq!(with["content_hash"], without["content_hash"]);
+
+    let response = render(&service, "without", &serde_json::json!({}));
+    assert_eq!(response.status(), 200);
 }
 
 #[test]
-fn a_fixture_that_is_not_a_render_request_is_rejected() {
+fn missing_data_is_validated_as_an_empty_object() {
     let service = Service::start();
 
-    for fixture in ["{ nope", "{}", r#"{"data":{},"brand":{"id":"acme"}}"#] {
-        let form = reqwest::blocking::multipart::Form::new()
-            .text("fixture", fixture)
-            .part("file", file_part("main.typ", TRIVIAL));
+    let form = reqwest::blocking::multipart::Form::new().part(
+        "file",
+        file_part("main.typ", r#"#assert.eq(json("example/data.json"), (:))"#),
+    );
 
-        assert_eq!(
-            post_multipart(&service, "/templates/example", form).status(),
-            400
+    assert_eq!(
+        post_multipart(&service, "/templates/example", form).status(),
+        201
+    );
+}
+
+#[test]
+fn an_invoice_template_without_data_is_rejected() {
+    let service = Service::start();
+    let _brand = publish_sample_brand(&service, "acme");
+
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("brand", r#"{"id":"acme","version":1}"#)
+        .part("file", file_part("main.typ", TRIVIAL))
+        .part(
+            "file",
+            file_part(
+                "template.json",
+                r#"{"brand":"../../brand","profile":"basic","type":"invoice"}"#,
+            ),
         );
-    }
+    let response = post_multipart(&service, "/templates/invoice", form);
+
+    assert_eq!(response.status(), 422);
+
+    let body = response.text().expect("no body");
+    assert!(body.contains("missing field"), "unexpected error: {body}");
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
+}
+
+#[test]
+fn reserved_names_do_not_reach_the_template() {
+    let service = Service::start();
+    let data = serde_json::json!({ "title": "Hello" });
+
+    let response = publish_files(
+        &service,
+        "example",
+        "main.typ",
+        &data,
+        &[(
+            "main.typ",
+            r#"#assert.eq(json("example/data.json"), (title: "Hello"))"#,
+        )],
+    );
+    assert_eq!(response.status(), 201);
+
+    let response = render(
+        &service,
+        "example",
+        &serde_json::json!({
+            "archival": true,
+            "brand": { "id": "acme", "version": 1 },
+            "lang": "de",
+            "title": "Hello",
+        }),
+    );
+    assert_eq!(response.status(), 200);
 }
 
 // -----------------------------------------------------------------------------
@@ -1291,7 +1440,7 @@ fn publishing_under_an_invalid_id_stores_nothing() {
                 &service,
                 id,
                 "main.typ",
-                r#"{"data":{}}"#,
+                &serde_json::json!({}),
                 &[("main.typ", source)],
             ));
         }
@@ -1313,7 +1462,7 @@ fn an_invalid_id_answers_like_an_unknown_one() {
     let service = Service::start();
 
     let _brand = publish_invoice(&service, "invoice");
-    let request = serde_json::json!({ "data": {} });
+    let request = serde_json::json!({});
 
     for (encoded, id) in [("unknown", "unknown"), ("a.b", "a.b"), ("a%2Fb", "a/b")] {
         let rendered = render(&service, encoded, &request);
@@ -1381,7 +1530,7 @@ fn a_published_version_can_be_read_back() {
         serde_json::from_str::<serde_json::Value>(&body).expect("manifest is not valid JSON");
 
     assert_eq!(manifest["template_id"], "example");
-    assert!(manifest.get("fixture").is_none());
+    assert!(manifest.get("data").is_none());
 }
 
 #[test]
@@ -1468,10 +1617,8 @@ fn publishes_and_renders() {
     let response = reqwest::blocking::Client::new()
         .post(format!("{}/templates/example/1/render", service.base()))
         .json(&serde_json::json!({
-            "data": {
-                "title": "Hello",
-                "message": "An example message."
-            },
+            "title": "Hello",
+            "message": "An example message.",
             "archival": false,
         }))
         .send()
@@ -1510,10 +1657,8 @@ fn renders_with_default_options() {
     let response = reqwest::blocking::Client::new()
         .post(format!("{}/templates/defaults/1/render", service.base()))
         .json(&serde_json::json!({
-            "data": {
-                "title": "Hello",
-                "message": "Defaults."
-            }
+            "title": "Hello",
+            "message": "Defaults."
         }))
         .send()
         .expect("the render request failed");
@@ -1536,10 +1681,8 @@ fn an_archival_render_without_xml_is_a_pdf() {
     let response = reqwest::blocking::Client::new()
         .post(format!("{}/templates/archival/1/render", service.base()))
         .json(&serde_json::json!({
-            "data": {
-                "title": "Archive",
-                "message": "PDF/A"
-            },
+            "title": "Archive",
+            "message": "PDF/A",
             "archival": true,
         }))
         .send()
@@ -1562,9 +1705,7 @@ fn unknown_version_is_not_found() {
 
     let response = reqwest::blocking::Client::new()
         .post(format!("{}/templates/nothing/1/render", service.base()))
-        .json(&serde_json::json!({
-            "data": {}
-        }))
+        .json(&serde_json::json!({}))
         .send()
         .expect("the request failed");
 
@@ -1602,7 +1743,7 @@ fn renders_ad_hoc_source() {
         .text("data", r#"{"title":"Ad hoc"}"#)
         .part(
             "file",
-            file_part("main.typ", "#json(\"__data/request.json\")\n= Ad hoc"),
+            file_part("main.typ", "#json(\"example/data.json\")\n= Ad hoc"),
         );
 
     let response = post_multipart(&service, "/render", form);
@@ -1656,7 +1797,7 @@ fn ad_hoc_render_reads_an_uploaded_brand_and_the_data() {
             "file",
             file_part(
                 "documents/sales/invoice/main.typ",
-                r#"#json("__data/request.json").data.title
+                r#"#json("example/data.json").title
 
 #json("../../brand/identity.json").business.name"#,
             ),
@@ -1737,7 +1878,7 @@ fn a_template_without_code_for_the_xml_carries_it() {
     );
 }
 
-/// A `document` block in the request is an unknown field.
+/// A `document` block in the request is ordinary data.
 #[test]
 fn a_template_without_a_type_ignores_the_document_block() {
     let service = Service::start();
@@ -1752,7 +1893,6 @@ fn a_template_without_a_type_ignores_the_document_block() {
     ] {
         let request = serde_json::json!({
             "brand": { "id": "acme", "version": 1 },
-            "data": {},
             "document": document,
         });
 
@@ -1760,7 +1900,7 @@ fn a_template_without_a_type_ignores_the_document_block() {
             &service,
             template_id,
             "main.typ",
-            &request.to_string(),
+            &request,
             &[
                 ("main.typ", TRIVIAL),
                 ("template.json", r#"{"brand":"../../brand"}"#),
@@ -1871,7 +2011,7 @@ fn the_server_rejects_a_template_that_does_not_compile() {
     let service = Service::start();
 
     let form = reqwest::blocking::multipart::Form::new()
-        .text("fixture", r#"{"data":{}}"#)
+        .text("data", "{}")
         .part(
             "file",
             file_part("main.typ", "#definitely-does-not-exist()"),
@@ -1893,7 +2033,7 @@ fn the_server_rejects_an_illegal_path_at_publish() {
     let service = Service::start();
 
     let form = reqwest::blocking::multipart::Form::new()
-        .text("fixture", r#"{"data":{}}"#)
+        .text("data", "{}")
         .part("file", file_part("main.typ", TRIVIAL))
         .part("file", file_part("../escape.typ", TRIVIAL));
 
@@ -1911,9 +2051,13 @@ fn invoice_data_that_is_not_an_invoice_is_rejected() {
     for (data, problem) in [
         (serde_json::json!({}), "missing field"),
         (serde_json::json!({ "buyer": {} }), "unknown field `buyer`"),
+        (
+            serde_json::json!({ "data": invoice_request() }),
+            "unknown field `data`",
+        ),
     ] {
-        let mut request = branded_invoice_request("acme", 1);
-        request["data"] = data;
+        let mut request = data;
+        request["brand"] = serde_json::json!({ "id": "acme", "version": 1 });
 
         let response = render(&service, "shape", &request);
 
@@ -1932,8 +2076,8 @@ fn an_invalid_invoice_reports_every_problem() {
     let _brand = publish_invoice(&service, "invalid");
 
     let mut request = branded_invoice_request("acme", 1);
-    request["data"]["currency"] = "EURO".into();
-    request["data"]["issued"] = "30.07.2026".into();
+    request["currency"] = "EURO".into();
+    request["issued"] = "30.07.2026".into();
 
     let response = render(&service, "invalid", &request);
 
@@ -1951,7 +2095,7 @@ fn a_render_that_cannot_compile_is_a_client_error() {
 
     let response = reqwest::blocking::Client::new()
         .post(format!("{}/templates/needs-data/1/render", service.base()))
-        .json(&serde_json::json!({ "data": { "nothing": "useful" } }))
+        .json(&serde_json::json!({ "nothing": "useful" }))
         .send()
         .expect("the request failed");
 
@@ -1966,7 +2110,7 @@ fn a_publish_with_an_unreadable_source_is_rejected() {
     // Files::validate() and fails while the engine prepares the Typst source,
     // so the validation fails with an internal error.
     let form = reqwest::blocking::multipart::Form::new()
-        .text("fixture", r#"{"data":{}}"#)
+        .text("data", "{}")
         .part("file", binary_file_part("main.typ", vec![0xff, 0xfe, 0xfd]));
 
     let response = post_multipart(&service, "/templates/non-utf8", form);
@@ -2094,7 +2238,7 @@ fn a_non_utf8_publish_entrypoint_is_rejected() {
             "entrypoint",
             reqwest::blocking::multipart::Part::bytes(vec![0xff, 0xfe]),
         )
-        .text("fixture", r#"{"data":{}}"#)
+        .text("data", "{}")
         .part("file", file_part("main.typ", TRIVIAL));
 
     assert_eq!(
@@ -2185,10 +2329,8 @@ fn archival_render_returns_500_when_artifact_storage_fails() {
             service.base()
         ))
         .json(&serde_json::json!({
-            "data": {
-                "title": "Archive",
-                "message": "Persistence must fail"
-            },
+            "title": "Archive",
+            "message": "Persistence must fail",
             "archival": true
         }))
         .send()
@@ -2225,19 +2367,6 @@ fn malformed_multipart_field_is_rejected() {
         .expect("the request failed");
 
     assert_eq!(response.status(), 400);
-}
-
-#[test]
-fn a_missing_publish_fixture_is_rejected() {
-    let service = Service::start();
-
-    let form =
-        reqwest::blocking::multipart::Form::new().part("file", file_part("main.typ", TRIVIAL));
-
-    assert_eq!(
-        post_multipart(&service, "/templates/missing-fixture", form).status(),
-        400
-    );
 }
 
 #[test]
@@ -2481,7 +2610,7 @@ fn a_manifest_inside_a_template_changes_nothing_after_a_restart() {
             &service,
             id,
             "main.typ",
-            r#"{"data":{}}"#,
+            &serde_json::json!({}),
             &[("main.typ", TRIVIAL), ("1/manifest.json", &manifest)],
         );
         assert_eq!(response.status(), 201, "{id}");
@@ -2504,7 +2633,7 @@ fn a_template_reads_its_own_manifest_after_a_restart() {
         &service,
         "own",
         "main.typ",
-        r#"{"data":{}}"#,
+        &serde_json::json!({}),
         &[
             ("main.typ", r#"#json("manifest.json").title"#),
             ("manifest.json", r#"{"title":"Packing list"}"#),
@@ -2514,7 +2643,7 @@ fn a_template_reads_its_own_manifest_after_a_restart() {
 
     service.restart();
 
-    let response = render(&service, "own", &serde_json::json!({ "data": {} }));
+    let response = render(&service, "own", &serde_json::json!({}));
     assert_eq!(response.status(), 200);
 
     let page = lopdf::Document::load_mem(&response.bytes().expect("no body"))
@@ -2696,10 +2825,8 @@ fn exhausted_worker_is_recycled() {
         let response = client
             .post(&url)
             .json(&serde_json::json!({
-                "data": {
-                    "title": "Recycle",
-                    "message": format!("Job {job}")
-                }
+                "title": "Recycle",
+                "message": format!("Job {job}")
             }))
             .send()
             .expect("render request failed");
@@ -2716,10 +2843,8 @@ fn exhausted_worker_is_recycled() {
     let response = client
         .post(&url)
         .json(&serde_json::json!({
-            "data": {
-                "title": "Recycle",
-                "message": "Replacement worker"
-            }
+            "title": "Recycle",
+            "message": "Replacement worker"
         }))
         .send()
         .expect("replacement render request failed");

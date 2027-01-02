@@ -517,18 +517,13 @@ mod tests {
         let identity = std::fs::read_to_string(format!("{ASSETS}brand/identity.json"))
             .expect("sample identity must exist");
 
-        let request =
-            std::fs::read_to_string(format!("{ASSETS}templates/invoice/__data/request.json"))
-                .expect("example request must exist");
-
-        let request: serde_json::Value =
-            serde_json::from_str(&request).expect("example request must be json");
+        let data = std::fs::read_to_string(format!("{ASSETS}templates/invoice/example/data.json"))
+            .expect("example data must exist");
 
         (
             serde_json::from_str(&identity)
                 .expect("sample identity must match the identity schema"),
-            serde_json::from_value(request["data"].clone())
-                .expect("request data must match the invoice schema"),
+            serde_json::from_str(&data).expect("example data must match the invoice schema"),
         )
     }
 

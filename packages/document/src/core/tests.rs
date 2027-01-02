@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use super::{
-    Error, IDENTITY, Identity, Invoice, Profile,
+    Data, Error, IDENTITY, Identity, Invoice, Profile,
     engine::{CompileError, Engine, RenderOptions},
     files::Files,
     finalize_pdf,
@@ -21,13 +21,17 @@ fn template_root(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Loads a template the same way the CLI and the server do.
+/// Loads a template and its example data the same way the CLI does.
 ///
 /// Deliberately not a bespoke walker: reading the bundle through the real code
 /// path means these tests also cover which files are excluded from it.
-fn template(name: &str) -> Files {
-    Files::read_dir(&template_root(name), "main.typ")
+fn read_template(name: &str) -> (Files, Data) {
+    Files::read_template(&template_root(name), "main.typ", None)
         .unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+fn template(name: &str) -> Files {
+    read_template(name).0
 }
 
 /// The invoice template with the sample brand, which it needs to render.
@@ -41,18 +45,9 @@ fn invoice() -> Files {
     files
 }
 
-/// The render data a template ships for local work, as the host would inject
-/// it. Only the `data` half is passed to the engine -- the rest of the request
-/// is context the engine derives itself.
-fn request_data(name: &str) -> serde_json::Value {
-    let path = template_root(name).join("__data/request.json");
-
-    let request: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
-    )
-    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-
-    request["data"].clone()
+/// The data a template ships for local work.
+fn example_data(name: &str) -> Data {
+    read_template(name).1
 }
 
 /// The starter template, the one `template init` writes and the container
@@ -63,7 +58,7 @@ fn renders_the_example() {
 
     match engine.render(
         &template("minimal"),
-        Some(&request_data("minimal")),
+        &example_data("minimal"),
         None,
         &RenderOptions::default(),
     ) {
@@ -84,7 +79,7 @@ fn renders_the_invoice() {
 
     match engine.render(
         &invoice(),
-        Some(&request_data("invoice")),
+        &example_data("invoice"),
         None,
         &RenderOptions::default(),
     ) {
@@ -96,10 +91,10 @@ fn renders_the_invoice() {
     }
 }
 
-/// The sample request with one untaxed line of 100.00 per category and reason.
+/// The example data with one untaxed line of 100.00 per category and reason.
 /// Checked like the server checks it, so the tests only render valid invoices.
-fn untaxed_invoice(entries: &[(&str, &str)]) -> serde_json::Value {
-    let mut data = request_data("invoice");
+fn untaxed_invoice(entries: &[(&str, &str)]) -> Data {
+    let mut data = example_data("invoice");
     let net = format!("{}.00", entries.len() * 100);
 
     data["customer"]["vat_id"] = "DE987654321".into();
@@ -139,7 +134,7 @@ fn untaxed_invoice(entries: &[(&str, &str)]) -> serde_json::Value {
         .expect("failed to read identity");
     let identity: Identity = serde_json::from_slice(&identity).expect("failed to parse identity");
 
-    serde_json::from_value::<Invoice>(data.clone())
+    serde_json::from_value::<Invoice>(data.clone().into())
         .expect("failed to parse invoice")
         .validate(&identity, Profile::En16931)
         .unwrap_or_else(|error| panic!("{:?}", error.problems));
@@ -147,14 +142,14 @@ fn untaxed_invoice(entries: &[(&str, &str)]) -> serde_json::Value {
     data
 }
 
-fn render_invoice(data: &serde_json::Value) -> Vec<u8> {
+fn render_invoice(data: &Data) -> Vec<u8> {
     Engine::new()
-        .render(&invoice(), Some(data), None, &RenderOptions::default())
+        .render(&invoice(), data, None, &RenderOptions::default())
         .unwrap_or_else(|error| panic!("{error:#?}"))
         .pdf
 }
 
-fn invoice_text(data: &serde_json::Value) -> String {
+fn invoice_text(data: &Data) -> String {
     lopdf::Document::load_mem(&render_invoice(data))
         .expect("failed to load pdf")
         .extract_text(&[1])
@@ -203,7 +198,7 @@ fn the_invoice_shows_an_exemption_reason_as_given() {
 /// The reason a standard rate carries is printed like any other.
 #[test]
 fn the_invoice_shows_the_reason_of_a_taxed_entry() {
-    let mut data = request_data("invoice");
+    let mut data = example_data("invoice");
     data["totals"]["breakdown"][0]["exemption_reason"] = "Special scheme".into();
 
     assert!(invoice_text(&data).contains("Special scheme"));
@@ -211,7 +206,7 @@ fn the_invoice_shows_the_reason_of_a_taxed_entry() {
 
 #[test]
 fn an_invoice_without_a_reason_to_show_stays_the_same() {
-    let sample = request_data("invoice");
+    let sample = example_data("invoice");
 
     for reason in [serde_json::Value::Null, "".into()] {
         let mut data = sample.clone();
@@ -232,12 +227,7 @@ fn an_invoice_without_a_reason_to_show_stays_the_same() {
 fn rejects_missing_data() {
     let mut engine = Engine::new();
 
-    let result = engine.render(
-        &invoice(),
-        None::<&serde_json::Value>,
-        None,
-        &RenderOptions::default(),
-    );
+    let result = engine.render(&invoice(), &Data::new(), None, &RenderOptions::default());
 
     assert!(
         matches!(result, Err(CompileError::Template { .. })),
@@ -252,18 +242,12 @@ fn rejects_missing_data() {
 fn output_is_deterministic() {
     let mut engine = Engine::new();
     let options = RenderOptions::default();
-    let data = request_data("invoice");
+    let data = example_data("invoice");
     let files = invoice();
 
-    let first = engine
-        .render(&files, Some(&data), None, &options)
-        .unwrap()
-        .pdf;
+    let first = engine.render(&files, &data, None, &options).unwrap().pdf;
 
-    let second = engine
-        .render(&files, Some(&data), None, &options)
-        .unwrap()
-        .pdf;
+    let second = engine.render(&files, &data, None, &options).unwrap().pdf;
 
     assert_eq!(
         first, second,
@@ -271,15 +255,15 @@ fn output_is_deterministic() {
     );
 }
 
-/// The example directory carries its request file for local editing, but it is
-/// not part of what gets published.
+/// The template directory carries example data for local editing, but it is not
+/// part of what gets published.
 #[test]
-fn request_file_stays_out_of_the_bundle() {
+fn example_data_stays_out_of_the_bundle() {
     let files = template("invoice");
 
     assert!(
-        !files.content.contains_key("__data/request.json"),
-        "the injected request must not travel in the bundle"
+        !files.content.contains_key("example/data.json"),
+        "the example data must not travel in the bundle"
     );
 }
 

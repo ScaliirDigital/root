@@ -67,19 +67,17 @@ document template publish hello ./hello
 PUBLISHED  hello v1 (f4f0af09642e)
 ```
 
-Publishing first validates the template: it renders the example request in
-`__data/request.json` exactly like a real one and stores no PDF. No example
-request, no publish:
-otherwise "it uploads" is the only guarantee you have. A published version is
-never overwritten; republishing identical content returns the existing version
-instead of minting a new one.
+Publishing first validates the template: it renders the example data in
+`example/data.json` exactly like a real request and stores no PDF. A published
+version is never overwritten; republishing identical content returns the existing
+version instead of minting a new one.
 
 Rendering it takes data only:
 
 ```console
 curl -X POST localhost:8080/templates/hello/1/render \
   -H 'content-type: application/json' \
-  -d '{"data": {"title": "Hello", "message": "An example message."}}' \
+  -d '{"title": "Hello", "message": "An example message."}' \
   -o hello.pdf
 ```
 
@@ -96,9 +94,9 @@ documents/
   brand/                    identity.json, logo.svg
   invoice/
   sales/invoice/
-    __data/request.json     an example request, for editing locally and for the
-                            validation at publish
     de.json, en.json
+    example/data.json       example data, for editing locally and for the
+                            validation at publish
     format.typ              the formatters for dates, amounts and rates
     layout.typ              the building blocks of the page
     main.typ                the entrypoint: reads the inputs and composes the page
@@ -113,8 +111,7 @@ and brands have immutable versions, so neither can drift between renders.
 Data arrives as a value, never as syntax:
 
 ```typst
-#let request = json("__data/request.json")
-#let data = request.data
+#let data = json("example/data.json")
 ```
 
 That removes the entire escaping bug class — a customer name containing `&`
@@ -122,10 +119,10 @@ cannot break the document, because it never becomes part of the source.
 Missing or malformed data is a compile error, so a mistake fails loudly instead
 of rendering an empty field.
 
-At render time the server injects the request at that path, beside the
+At render time the server puts the data of the request at that path, beside the
 entrypoint, so the template reads the same file locally and in production.
-`__data/` is reserved for this at every depth: local copies are never published,
-and an upload that contains one is refused.
+`archival`, `brand` and `lang` are reserved at the top level of a request and are
+not data. `__data/` is reserved for `document`.
 
 `entrypoint` defaults to `main.typ` and only needs naming for file sets with
 several roots. Each uploaded part's filename becomes its path inside the
@@ -203,8 +200,8 @@ document template init ./documents/sales/invoice --template invoice --brand ./do
 document template check ./documents/sales/invoice
 ```
 
-Publish both. `--brand` now names the published brand for the validation, and
-replaces a `brand` in the example request. It is not stored with the template:
+Publish both. `--brand` now names the published brand for the validation. It is not
+stored with the template:
 
 ```console
 document brand publish acme ./documents/brand
@@ -216,7 +213,7 @@ businesses:
 
 ```console
 jq '.brand = {id: "acme", version: 1}' \
-  ./documents/sales/invoice/__data/request.json > request.json
+  ./documents/sales/invoice/example/data.json > request.json
 
 curl -fsS -X POST localhost:8080/templates/invoice/1/render \
   -H 'content-type: application/json' \
@@ -257,13 +254,14 @@ The request carries the brand next to the data:
 ```json
 {
   "brand": { "id": "acme", "version": 1 },
-  "data": { "number": "2026-0042", "issued": "2026-08-13" }
+  "number": "2026-0042",
+  "issued": "2026-08-13"
 }
 ```
 
 Business and payment details are not in the request. The page and the XML both
 read them from the identity of the selected brand, so they cannot name different
-businesses. An invoice for a template without a [brand](#brands) answers 422.
+businesses.
 
 A template contains no code for the XML: `document` attaches it to every invoice
 as `factur-x.xml`. A template that attaches a file with this name itself is
@@ -271,7 +269,7 @@ refused with 422 when it is published as an invoice template. Its other attachme
 are kept.
 
 `template check` and `document compile` check `template.json` and the page. The
-invoice data and the XML are first checked at publish, with the example request.
+invoice data and the XML are first checked at publish, with the example data.
 
 An invoice is always rendered as PDF/A-3b with a fixed timestamp —
 that is the container attachments require, so you never have to ask for it.
@@ -291,7 +289,7 @@ One binary, whether you are editing a template or running the service.
 | `document template init <dir> [--template minimal\|invoice] [--compile] [--brand <dir>]` | write a built-in template that names the brand, and render it with `--compile` |
 | `document template check <dir> [--brand <dir>]` | compile against the data, exit 0 or 1 |
 | `document template hash <dir>` | the bundle's content address |
-| `document template publish <id> <dir> [--brand <id>@<version>]` | validate it with the example request and store it as a new version |
+| `document template publish <id> <dir> [--brand <id>@<version>]` | validate it with the example data and store it as a new version |
 | `document template list` | what is published |
 | `document template get <id> <version>` | the manifest of one version |
 | `document brand init <dir>` | write an example identity and logo |
@@ -355,8 +353,8 @@ is **not** enforced in-process — `setrlimit` needs `unsafe`, which this crate
 forbids. Set it in your deployment.
 
 A brand's `identity.json` is published, and a published version is never deleted.
-Put your own business details there, not a real customer record. The example request
-is sent to the server for the validation, but not stored.
+Put your own business details there, not a real customer record. The example data
+in `example/data.json` is sent to the server for the validation, but not stored.
 
 ## Performance
 
