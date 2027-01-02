@@ -231,19 +231,31 @@ stores nothing.
 
 ## Invoices
 
-`document` generates the Factur-X XML itself. You send invoice data and name a
-profile; the server validates the data against that profile, builds the XML,
+`document` generates the Factur-X XML itself. The template names a profile and you
+send invoice data; the server validates the data against that profile, builds the XML,
 embeds it, and writes the XMP metadata that makes the result a ZUGFeRD invoice
 rather than a PDF with a file stuck to it.
 
 [Rendering with a published brand](#rendering-with-a-published-brand) shows every
 step from an empty directory to the finished invoice.
 
-The request carries a `document` block and the brand next to the data:
+A template states in `template.json` that it produces invoices:
 
 ```json
 {
-  "document": { "type": "invoice", "profile": "en16931" },
+  "brand": "../../brand",
+  "profile": "en16931",
+  "type": "invoice"
+}
+```
+
+`profile` is `minimum`, `basic` or `en16931`, and a template without `type` produces
+a plain document.
+
+The request carries the brand next to the data:
+
+```json
+{
   "brand": { "id": "acme", "version": 1 },
   "data": { "number": "2026-0042", "issued": "2026-08-13" }
 }
@@ -255,11 +267,11 @@ businesses. An invoice for a template without a [brand](#brands) answers 422.
 
 A template contains no code for the XML: `document` attaches it to every invoice
 as `factur-x.xml`. A template that attaches a file with this name itself is
-refused with 422 when it is rendered as an invoice. Its other attachments are kept.
+refused with 422 when it is published as an invoice template. Its other attachments
+are kept.
 
-`template check` and `document compile` check only the page. The invoice data and
-the XML are first checked at publish, if the example request has the `document`
-block.
+`template check` and `document compile` check `template.json` and the page. The
+invoice data and the XML are first checked at publish, with the example request.
 
 An invoice is always rendered as PDF/A-3b with a fixed timestamp —
 that is the container attachments require, so you never have to ask for it.

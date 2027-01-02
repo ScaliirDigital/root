@@ -513,24 +513,24 @@ fn page_and_xml(response: reqwest::blocking::Response) -> (String, String) {
     )
 }
 
-/// Publishes `source` as a template of the user's own and renders it as an
-/// invoice. The fixture has no `document` block, so publishing renders no invoice.
-fn render_own_invoice(service: &Service, source: &str) -> reqwest::blocking::Response {
+/// Publishes `source` as an invoice template of the user's own, validated with a
+/// complete invoice.
+fn publish_own_invoice(service: &Service, source: &str) -> reqwest::blocking::Response {
     let _brand = publish_sample_brand(service, "acme");
 
-    let response = publish_files(
+    publish_files(
         service,
         "own",
         "src/main.typ",
-        r#"{"brand":{"id":"acme","version":1},"data":{}}"#,
+        &branded_invoice_request("acme", 1).to_string(),
         &[
             ("src/main.typ", source),
-            ("src/template.json", r#"{"brand":"../../brand"}"#),
+            (
+                "src/template.json",
+                r#"{"brand":"../../brand","profile":"basic","type":"invoice"}"#,
+            ),
         ],
-    );
-    assert_eq!(response.status(), 201);
-
-    render(service, "own", &branded_invoice_request("acme", 1))
+    )
 }
 
 /// Runs a `document brand` command against the service.
@@ -1058,7 +1058,7 @@ fn a_template_without_a_brand_ignores_the_one_in_the_request() {
 }
 
 #[test]
-fn a_misplaced_brand_is_refused_at_publish() {
+fn invalid_settings_are_refused_at_publish() {
     const MISPLACED: &str = "`brand` in `template.json` must lead";
 
     let service = Service::start();
@@ -1073,6 +1073,31 @@ fn a_misplaced_brand_is_refused_at_publish() {
             "unknown field `brands`",
         ),
         (
+            r#"{"brand":"../../brand","profile":"basic","type":"letter"}"#,
+            "a.txt",
+            "unknown variant `letter`, expected `invoice`",
+        ),
+        (
+            r#"{"brand":"../../brand","profile":"extended","type":"invoice"}"#,
+            "a.txt",
+            "unknown variant `extended`, expected one of `minimum`, `basic`, `en16931`",
+        ),
+        (
+            r#"{"brand":"../../brand","type":"invoice"}"#,
+            "a.txt",
+            "`type` needs `profile`",
+        ),
+        (
+            r#"{"profile":"basic","type":"invoice"}"#,
+            "a.txt",
+            "`type` needs `brand`",
+        ),
+        (
+            r#"{"brand":"../../brand","profile":"basic"}"#,
+            "a.txt",
+            "`profile` needs `type`",
+        ),
+        (
             r#"{"brand":"../../brand"}"#,
             "src/__data/request.json",
             "which is reserved for the data of a request",
@@ -1080,7 +1105,7 @@ fn a_misplaced_brand_is_refused_at_publish() {
     ] {
         let response = publish_files(
             &service,
-            "misplaced",
+            "invalid",
             "main.typ",
             r#"{"data":{},"brand":{"id":"acme","version":1}}"#,
             &[
@@ -1145,21 +1170,28 @@ fn a_failed_validation_stores_no_version() {
     let invalid = temp.path().join("invalid.json");
     let mut request = invoice_request();
     request["data"]["currency"] = "EURO".into();
+    request["data"]["issued"] = "30.07.2026".into();
     fs::write(&invalid, request.to_string()).expect("failed to write request");
 
-    for (args, reason) in [
-        (&[][..], "the template needs a brand"),
-        (&["--brand", "acme@2"], "brand `acme` version 2 not found"),
+    for (args, reasons) in [
+        (&[][..], &["the template needs a brand"][..]),
+        (
+            &["--brand", "acme@2"],
+            &["brand `acme` version 2 not found"],
+        ),
         (
             &["--brand", "acme@1", "--data", path_str(&invalid)],
-            "`currency` is not an ISO 4217 code",
+            &["`currency` is not an ISO 4217 code", "`issued`"],
         ),
     ] {
         let output = publish_with(&service, "invoice", &invoice_directory(), args);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert!(!output.status.success());
-        assert!(stderr.contains(reason), "no `{reason}` in:\n{stderr}");
+
+        for reason in reasons {
+            assert!(stderr.contains(reason), "no `{reason}` in:\n{stderr}");
+        }
     }
 
     assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
@@ -1604,17 +1636,66 @@ fn an_archival_render_carries_zugferd_metadata() {
 fn a_template_without_code_for_the_xml_carries_it() {
     let service = Service::start();
 
-    let (page, xml) = page_and_xml(render_own_invoice(&service, "Own template"));
+    assert_eq!(publish_own_invoice(&service, "Own template").status(), 201);
+
+    let request = branded_invoice_request("acme", 1);
+    let (page, xml) = page_and_xml(render(&service, "own", &request));
 
     assert!(page.contains("Own template"), "page text:\n{page}");
     assert!(xml.contains("2026-0042"), "no invoice number in:\n{xml}");
+    assert!(
+        xml.contains("urn:factur-x.eu:1p0:basic"),
+        "not the profile of the template in:\n{xml}"
+    );
+}
+
+/// A `document` block in the request is an unknown field.
+#[test]
+fn a_template_without_a_type_ignores_the_document_block() {
+    let service = Service::start();
+    let _brand = publish_sample_brand(&service, "acme");
+
+    for (template_id, document) in [
+        (
+            "valid",
+            serde_json::json!({ "type": "invoice", "profile": "en16931" }),
+        ),
+        ("malformed", serde_json::json!("nonsense")),
+    ] {
+        let request = serde_json::json!({
+            "brand": { "id": "acme", "version": 1 },
+            "data": {},
+            "document": document,
+        });
+
+        let published = publish_files(
+            &service,
+            template_id,
+            "main.typ",
+            &request.to_string(),
+            &[
+                ("main.typ", TRIVIAL),
+                ("template.json", r#"{"brand":"../../brand"}"#),
+            ],
+        );
+        assert_eq!(published.status(), 201, "{template_id}");
+
+        let response = render(&service, template_id, &request);
+        assert_eq!(response.status(), 200, "{template_id}");
+
+        let pdf = response.bytes().expect("no body");
+        assert!(pdf.starts_with(b"%PDF"));
+        assert!(!String::from_utf8_lossy(&pdf).contains("factur-x.xml"));
+    }
+
+    assert!(!service.data.path().join("artifacts").exists());
 }
 
 #[test]
 fn a_template_that_attaches_the_xml_is_rejected_as_an_invoice() {
     let service = Service::start();
 
-    let response = render_own_invoice(&service, r#"#pdf.attach("factur-x.xml", bytes("<own/>"))"#);
+    let response = publish_own_invoice(&service, r#"#pdf.attach("factur-x.xml", bytes("<own/>"))"#);
 
     assert_eq!(response.status(), 422);
 
@@ -1626,6 +1707,7 @@ fn a_template_that_attaches_the_xml_is_rejected_as_an_invoice() {
         ),
         "unexpected error: {body}"
     );
+    assert_eq!(get_json(&service, "/templates"), serde_json::json!([]));
 }
 
 #[test]
@@ -1730,22 +1812,6 @@ fn the_server_rejects_an_illegal_path_at_publish() {
     assert_eq!(
         post_multipart(&service, "/templates/escape", form).status(),
         422
-    );
-}
-
-#[test]
-fn an_invoice_without_an_identity_is_rejected() {
-    let service = Service::start();
-    let (_temp, _directory) = publish_example(&service, "no-identity");
-
-    let response = render(&service, "no-identity", &invoice_request());
-
-    assert_eq!(response.status(), 422);
-
-    let body = response.text().expect("no body");
-    assert!(
-        body.contains("an invoice needs an identity: add `brand` to `template.json`"),
-        "unexpected error: {body}"
     );
 }
 

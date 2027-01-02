@@ -1391,7 +1391,8 @@ fn the_invoice_layout_and_formatters_read_no_files() {
     }
 }
 
-/// `document` attaches the XML itself, so nothing may suggest code for it.
+/// `document` attaches the XML itself, so nothing may suggest code for it, or a
+/// request that asks for it.
 #[test]
 fn the_invoice_template_and_the_documentation_show_no_code_for_the_xml() {
     let mut texts: Vec<_> = repository_invoice()
@@ -1424,7 +1425,13 @@ fn the_invoice_template_and_the_documentation_show_no_code_for_the_xml() {
     }
 
     for (name, text) in texts {
-        for term in ["has_xml", "pdf.attach", "request.attachment"] {
+        for term in [
+            "has_xml",
+            "pdf.attach",
+            "request.attachment",
+            "\"document\":",
+            "`document` block",
+        ] {
             assert!(!text.contains(term), "{name} contains `{term}`");
         }
     }
@@ -1453,8 +1460,42 @@ fn init_writes_the_same_brand_path_from_every_directory() {
     assert_eq!(
         fs::read_to_string(sales.join("invoice/template.json"))
             .expect("failed to read template settings"),
-        "{\n  \"brand\": \"../../brand\"\n}\n"
+        "{\n  \"brand\": \"../../brand\",\n  \"profile\": \"en16931\",\n  \"type\": \"invoice\"\n}\n"
     );
+}
+
+/// One level and the most levels a template can lie below the directory that
+/// contains the brand.
+#[test]
+fn init_writes_the_settings_of_an_invoice_template_at_every_depth() {
+    for (template, brand_path) in [
+        ("documents/invoice", "../brand"),
+        (
+            "documents/sales/europe/germany/invoice",
+            "../../../../brand",
+        ),
+    ] {
+        let temp = temp();
+        let directory = temp.path().join(template);
+        let brand = init_brand(temp.path(), "documents/brand");
+
+        assert_success(&run(&mut init_invoice(&directory, &brand)));
+
+        let settings: serde_json::Value = serde_json::from_slice(
+            &fs::read(directory.join("template.json")).expect("failed to read template settings"),
+        )
+        .expect("the template settings are not json");
+
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "brand": brand_path,
+                "profile": "en16931",
+                "type": "invoice",
+            })
+        );
+        assert_success(&run(document().args(["template", "check"]).arg(&directory)));
+    }
 }
 
 /// The quote has to be escaped in `template.json` and in the Typst sources.
@@ -1980,22 +2021,48 @@ fn a_misplaced_brand_is_refused_by_every_command() {
 }
 
 #[test]
-fn an_unknown_setting_is_refused_by_every_command() {
+fn invalid_settings_are_refused_by_every_command() {
     let temp = temp();
     let template = branded_template(temp.path());
 
     init_brand(temp.path(), "documents/brand");
-    fs::write(
-        template.join("template.json"),
-        r#"{"brands":"../../brand"}"#,
-    )
-    .expect("failed to write template settings");
 
-    for command in &mut template_commands(&template) {
-        let output = run(command);
+    for (settings, problem) in [
+        (r#"{"brands":"../../brand"}"#, "unknown field `brands`"),
+        (
+            r#"{"brand":"../../brand","profile":"basic","type":"letter"}"#,
+            "unknown variant `letter`, expected `invoice`",
+        ),
+        (
+            r#"{"brand":"../../brand","profile":"extended","type":"invoice"}"#,
+            "unknown variant `extended`, expected one of `minimum`, `basic`, `en16931`",
+        ),
+        (
+            r#"{"brand":"../../brand","type":"invoice"}"#,
+            "`type` needs `profile`",
+        ),
+        (
+            r#"{"profile":"basic","type":"invoice"}"#,
+            "`type` needs `brand`",
+        ),
+        (
+            r#"{"brand":"../../brand","profile":"basic"}"#,
+            "`profile` needs `type`",
+        ),
+    ] {
+        fs::write(template.join("template.json"), settings)
+            .expect("failed to write template settings");
 
-        assert_failure(&output);
-        assert!(stderr(&output).contains("template.json`: unknown field `brands`"));
+        for command in &mut template_commands(&template) {
+            let output = run(command);
+
+            assert_failure(&output);
+            assert!(
+                stderr(&output).contains(&format!("template.json`: {problem}")),
+                "{command:?}: {}",
+                stderr(&output)
+            );
+        }
     }
 }
 

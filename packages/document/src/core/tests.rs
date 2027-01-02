@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use super::{
-    DocumentKind, DocumentSpec, Error, IDENTITY, Identity, Invoice, Profile,
+    Error, IDENTITY, Identity, Invoice, Profile,
     engine::{CompileError, Engine, RenderOptions},
     files::Files,
     finalize_pdf,
@@ -285,12 +285,7 @@ fn request_file_stays_out_of_the_bundle() {
 
 #[test]
 fn finalize_pdf_maps_metadata_error() {
-    let spec = DocumentSpec {
-        kind: DocumentKind::Invoice,
-        profile: Profile::Minimum,
-    };
-
-    let result = finalize_pdf(b"not a pdf".to_vec(), Some(&spec));
+    let result = finalize_pdf(b"not a pdf".to_vec(), Some(Profile::Minimum));
 
     assert!(matches!(result, Err(Error::Internal(_))));
 }
