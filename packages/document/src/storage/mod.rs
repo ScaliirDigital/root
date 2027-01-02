@@ -55,6 +55,9 @@ const CACHE_ENTRIES: usize = 64;
 /// listing, so this ceiling catches a broken backend, not contention.
 const MAX_ATTEMPTS: u32 = 8;
 
+/// Longest ID of a template or a brand.
+const MAX_ID_LENGTH: usize = 64;
+
 // ---------------------------------------------------------------------------
 // What a version is
 // ---------------------------------------------------------------------------
@@ -75,6 +78,29 @@ impl Id {
             Self::Template(id) => format!("templates/{id}"),
             Self::Brand(id) => format!("brands/{id}"),
         }
+    }
+}
+
+/// Checks the ID of a template or a brand.
+///
+/// An ID is one segment of a URL and of a storage path. These characters need
+/// no escaping in either, so an ID has the same spelling everywhere.
+///
+/// # Errors
+///
+/// The rule, worded for the caller.
+pub fn parse_id(value: &str) -> Result<String, String> {
+    let valid = (1..=MAX_ID_LENGTH).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+
+    if valid {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "an ID consists of 1 to {MAX_ID_LENGTH} ASCII letters, digits, `-` and `_`"
+        ))
     }
 }
 
@@ -210,9 +236,18 @@ impl Storage {
     /// than silently hiding a version: serving a store that is quietly missing
     /// entries is worse than not serving at all.
     ///
+    /// Only the path decides what is a manifest. Every other object is skipped
+    /// without being fetched: a file of a bundle may have any name and content,
+    /// so it must never be read as a manifest. A `manifest.json` outside a
+    /// bundle whose path has an invalid ID or version is skipped with a warning,
+    /// because nothing can be published there.
+    ///
     /// # Errors
     ///
-    /// [`StorageError::Corrupt`] for an unreadable manifest,
+    /// [`StorageError::Unreadable`] for a manifest that cannot be fetched,
+    /// [`StorageError::Corrupt`] for a manifest that will not parse,
+    /// [`StorageError::Misplaced`] for a manifest whose kind, ID or version
+    /// differs from its path,
     /// [`StorageError::Backend`] if listing fails.
     pub async fn load(&self) -> Result<usize, StorageError> {
         let templates = self.objects.list(Some(&ObjectPath::from("templates")));
@@ -223,11 +258,27 @@ impl Storage {
         while let Some(object) = listing.next().await {
             let object = object?;
 
-            if object.location.filename() != Some("manifest.json") {
-                continue;
-            }
+            let Some((id, version)) = published_at(&object.location) else {
+                if object.location.filename() == Some("manifest.json")
+                    && !is_bundle_file(&object.location)
+                {
+                    tracing::warn!(
+                        path = %object.location,
+                        "manifest skipped: its path has no valid ID and version"
+                    );
+                }
 
-            let bytes = self.objects.get(&object.location).await?.bytes().await?;
+                continue;
+            };
+
+            // A timeout of the backend does not name the object, so the path is
+            // added here, for the request and for the body.
+            let bytes = async { self.objects.get(&object.location).await?.bytes().await }
+                .await
+                .map_err(|source| StorageError::Unreadable {
+                    path: object.location.to_string(),
+                    source,
+                })?;
 
             let manifest: Manifest =
                 serde_json::from_slice(&bytes).map_err(|source| StorageError::Corrupt {
@@ -235,7 +286,15 @@ impl Storage {
                     source,
                 })?;
 
-            index.insert((manifest.id.clone(), manifest.version), manifest);
+            if manifest.id != id || manifest.version != version {
+                return Err(StorageError::Misplaced {
+                    path: object.location.to_string(),
+                    id: manifest.id,
+                    version: manifest.version,
+                });
+            }
+
+            index.insert((id, version), manifest);
         }
 
         let count = index.len();
@@ -490,6 +549,36 @@ fn manifest_path(id: &Id, version: Version) -> ObjectPath {
     ObjectPath::from(format!("{}/{version}/manifest.json", id.directory()))
 }
 
+/// The ID and version whose manifest lies at `location`, the inverse of
+/// [`manifest_path`]. `None` for every other object.
+fn published_at(location: &ObjectPath) -> Option<(Id, Version)> {
+    let segments: Vec<&str> = location.as_ref().split('/').collect();
+
+    let [kind, id, version, _] = segments[..] else {
+        return None;
+    };
+
+    let id = parse_id(id).ok()?;
+    let id = match kind {
+        "templates" => Id::Template(id),
+        "brands" => Id::Brand(id),
+        _ => return None,
+    };
+    let version = version.parse().ok()?;
+
+    // Comparing the whole path also refuses a second spelling such as `01`.
+    (version > 0 && manifest_path(&id, version) == *location).then_some((id, version))
+}
+
+/// Whether `location` lies below `files/{content_hash}/`, under any ID.
+fn is_bundle_file(location: &ObjectPath) -> bool {
+    let segments: Vec<&str> = location.as_ref().split('/').collect();
+
+    segments
+        .windows(2)
+        .any(|pair| pair[0] == "files" && blake3::Hash::from_hex(pair[1]).is_ok())
+}
+
 fn file_path(id: &Id, content_hash: &str, path: &str) -> ObjectPath {
     ObjectPath::from(format!("{}/files/{content_hash}/{path}", id.directory()))
 }
@@ -528,11 +617,25 @@ pub enum StorageError {
     #[error("could not claim a version for {0} after {MAX_ATTEMPTS} attempts")]
     Contention(Id),
 
+    #[error("manifest `{path}` could not be fetched: {source}")]
+    Unreadable {
+        path: String,
+        #[source]
+        source: object_store::Error,
+    },
+
     #[error("manifest `{path}` is not readable")]
     Corrupt {
         path: String,
         #[source]
         source: serde_json::Error,
+    },
+
+    #[error("manifest `{path}` belongs to {id} version {version}")]
+    Misplaced {
+        path: String,
+        id: Id,
+        version: Version,
     },
 
     #[error("could not create local storage directory `{path}`")]
